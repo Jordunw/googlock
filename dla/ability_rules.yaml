@@ -48,6 +48,8 @@
 #              p-th quantile (0..1) of all other ultimates recomputed that way (Sinclair)
 #   (terms also take coef: an explicit spirit-power coefficient, e.g. calibrated from play)
 #   vars:    named numbers usable in expressions
+#   (expressions read a property's value by its name, and its scaling as <Name>_spirit (spirit power coefficient)
+#    or <Name>_weapon (weapon damage coefficient, weapon_power percentages / 100) when it has one)
 #   note:    shown in the dashboard
 defaults:                     # seconds of disable for CC the description names but the data has no duration for
   stun_s: 1.0
@@ -73,11 +75,11 @@ abilities:
 
   # ---------------------------------------------------------------- Wraith
   citadel_ability_card_toss:            # Card Trick
-    note: "2 stored cards per fight, plus one card per 100 resource (4 per bullet hit); the 0.6 s cooldown is between cards"
+    note: "2 stored cards per fight, plus one card per ResourcePerCard resource (CardResourcePerBulletHit per bullet hit x CardResourceGenPctScale % generation); CooldownBetweenCards between cards"
     uses: AbilityCharges
     terms:
       - {key: Damage, aoe: false}
-      - {key: Damage, per: proc, cd_key: CooldownBetweenCards, hits_needed: "ResourcePerCard / CardResourcePerBulletHit", aoe: false}
+      - {key: Damage, per: proc, cd_key: CooldownBetweenCards, hits_needed: "ResourcePerCard / (CardResourcePerBulletHit * CardResourceGenPctScale / 100)", aoe: false}
     heal: []
 
   # ---------------------------------------------------------------- Victor
@@ -144,9 +146,10 @@ abilities:
     heal: [{value: 0.18, of: hp}, {key: BonusHealth}]
     cc: {stun: 0.4}
   citadel_ability_chrono_kinetic_carbine:   # Paradox: Kinetic Carbine
-    note: "one charged shot: calibrated from play to ~100 + 5 x spirit power at full charge (~600 at 25 min on a spirit build), assumed 75% charged; time-stops the target (MinSlowDuration..MaxSlowDuration)"
+    note: "one charged shot: calibrated from play to ~100 + 5 x spirit power at full charge (~600 at 25 min on a spirit build) when MaxBonusBulletDamage scaled 125% (rescaled to its current scaling: 110% since 11-26), assumed 75% charged; time-stops the target (MinSlowDuration..MaxSlowDuration)"
     targets: 1
-    terms: [{value: 100, coef: 5.0, mult: 0.75, chan: spirit, aoe: false}]
+    vars: {calibrated_max_scale: 1.25}
+    terms: [{value: 100, coef: 5.0, mult: "0.75 * MaxBonusBulletDamage_weapon / calibrated_max_scale", chan: spirit, aoe: false}]
     cc: {stun: "MinSlowDuration + 0.7 * (MaxSlowDuration - MinSlowDuration)"}
   drifter_darkness:                     # Drifter: Eternal Night (ult)
     note: "blinds up to MaxTargets nearby enemies (vision cut to ~15 m) for AbilityDuration and isolates them for Bloodscent; valued as blind_weight x a stun"
@@ -162,11 +165,11 @@ abilities:
     note: "heals HealingFactor % of the damage dealt to heroes"
     heal: [{key: DPS, per: second, mult: "AbilityDuration * HealingFactor / 100", aoe: true}]
   ability_fencer_riposte:               # Apollo: Riposte
-    note: "only on a successful parry (~60% of casts): dash in, immobilize and disarm one enemy"
+    note: "only on a successful parry (~60% of casts): Pommel Hit on one enemy that hit Apollo for Damage, a slight knock-up and SlowPercent slow (no stamina) for SlowDuration (no immobilize / disarm since 11-26)"
     uses: 0.6
     targets: 1
-    terms: []
-    cc: {root: StunDuration, disarm: StunDuration, slow: "SlowPercent * SlowDuration"}
+    terms: [{key: Damage, aoe: false}]
+    cc: {stun: 0.4, slow: "SlowPercent * SlowDuration"}
   ability_fencer_lunge:                 # Apollo: Flawless Advance
     note: "MaxStabs lunges, between max-hold and perfect damage"
     terms: [{blend: [MaxDamageBeforePerfect, PerfectDamage, 0.5], mult: MaxStabs, aoe: true}]
@@ -435,6 +438,8 @@ abilities:
     amp: [{kind: defense, pct: 13, window: null}]
     note: "regenerates 13% of damage taken"
   ability_icebeam:                    # Kelvin: Arctic Beam
+    note: "DPS ramps from MinEffectivenessPercent % to full over the first MaxSlowTime s on a target (since 11-29): ~81% of full DPS over the beam"
+    terms: [{key: DPS, per: second, mult: "AbilityDuration - MaxSlowTime * (1 - MinEffectivenessPercent / 100) / 2"}]
     amp: [{kind: defense, pct: 3, window: AbilityDuration, targets: 3}]
   ability_smoke_bomb:                 # Haze: Smoke Bomb
     heal: [{value: 0.25, of: hp}]

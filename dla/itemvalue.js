@@ -8,7 +8,8 @@
   const CHANNELS = ["ehp", "heal", "recovery", "weapon", "spirit", "melee", "heal_denied", "slow", "hard_cc", "clip",
     "bullet_speed", "move", "sprint", "stamina", "range", "charges", "status_resist", "souls", "items"];
   const INSTANT = new Set(["heal", "heal_pct_hp", "recovery_heal", "barrier", "spirit_dmg", "spirit_pct_hp", "bullet_proc",
-    "bullet_proc_pct", "stun_s", "silence_s", "disarm_s", "hp_pct_full", "immune_bullet_s", "immune_all_s", "spirit_amp_proc"]);
+    "bullet_proc_pct", "stun_s", "silence_s", "disarm_s", "hp_pct_full", "immune_bullet_s", "immune_all_s", "spirit_amp_proc",
+    "max_hp_steal"]);
   const OVER_DURATION = new Set(["spirit_dps", "spirit_pct_hp_dps", "slow", "reflect_bullet", "reflect_spirit"]);
   const isNum = v => typeof v === "number" && isFinite(v);
   const truthy = v => v !== null && v !== undefined && v !== 0 && v !== false && v !== "" && !Number.isNaN(v);
@@ -83,16 +84,28 @@
     pc.slow = (cc.slow || 0) * tg;
     return { ab, passive, uses, pc, fl, pcCoef, flCoef, buff: buffCast * uses + buffFl };
   }
-  function addAmps(x, dmgPs, share, g, A) {          // damage amps / team buffs / damage reduction
+  function addAmps(x, dmgPs, share, g, A, f = 1.0) {  // damage amps / team buffs / damage reduction
     const T = A.combat_s, dst = x.passive ? x.fl : x.pc;
     for (const a of x.ab.amp || []) {
       const w = Math.min(truthy(a.window) ? a.window : T, T);
       if (a.kind === "defense") dst.heal += a.pct / 100 * g.incoming_dps * w * a.targets;
       else {
-        const extra = a.pct / 100 * dmgPs * w * a.targets;
+        const extra = a.pct / 100 * dmgPs * w * a.targets * f;
         for (const c of DMG_CH) dst[c] += extra * share[c];
       }
     }
+  }
+  function ampLevels(abs, A) {                       // amps stack diminishingly: 1 - prod(1 - level)
+    const T = A.combat_s, lv = [];
+    for (const x of abs) for (const a of x.ab.amp || []) {
+      if (a.kind === "defense") continue;
+      const w = Math.min(truthy(a.window) ? a.window : T, T);
+      lv.push(a.pct / 100 * Math.min(1.0, w * (x.passive ? 1.0 : x.uses) / T));
+    }
+    let lin = 0, prod = 1;
+    for (const v of lv) { lin += v; prod *= 1 - v; }
+    const tot = lv.length ? 1 - prod : 0.0;
+    return [tot, lin > 0 ? tot / lin : 1.0];
   }
   const scoreOf = (pc, A, ccEq) => { let s = 0; for (const c of DMG_CH) s += pc[c];
     return s + pc.heal + (pc.hard_cc + pc.slow * A.slow_to_stun / 100) * ccEq; };
@@ -106,7 +119,8 @@
     if (!totD) totD = 1.0;
     const dmgPs = totD / T, share = {};
     for (const c of DMG_CH) share[c] = d[c] / totD;
-    for (const x of abs) addAmps(x, dmgPs, share, g, A);           // pass 2
+    const [kitAmp, ampF] = ampLevels(abs, A);
+    for (const x of abs) addAmps(x, dmgPs, share, g, A, ampF);     // pass 2
     for (const x of abs) {                                         // pass 3: copied ult (Sinclair)
       if (x.ab.copy_ult === null || x.ab.copy_ult === undefined || !ults || !ults.length) continue;
       const cands = ults.map(u => { const y = abilityOut(u, sp, g, A); addAmps(y, dmgPs, share, g, A);
@@ -153,7 +167,7 @@
     }
     rows.forEach((r, i) => { r.echo = i === echoI; });
     return { sd: tot.spirit, wd: tot.weapon, md: tot.melee, sd_active: act.spirit, wd_active: act.weapon,
-      wd_buff: wdBuff, dsd_dsp: dsp, casts, echo, ult, ult_uses: ultUses, rows };
+      wd_buff: wdBuff, dsd_dsp: dsp, casts, echo, ult, ult_uses: ultUses, rows, kit_amp: kitAmp };
   }
 
   class Ref {
@@ -190,12 +204,13 @@
         });
         const n = ks.length, mean = f => ks.reduce((a, x) => a + x[f], 0) / n;
         k = { rows: null };
-        for (const f of ["sd", "wd", "md", "sd_active", "wd_active", "wd_buff", "dsd_dsp", "casts", "ult_uses"]) k[f] = mean(f);
+        for (const f of ["sd", "wd", "md", "sd_active", "wd_active", "wd_buff", "dsd_dsp", "casts", "ult_uses", "kit_amp"]) k[f] = mean(f);
         k.echo = Object.fromEntries(KIT_CH.map(c => [c, ks.reduce((a, x) => a + x.echo[c], 0) / n]));
         k.ult = Object.fromEntries(KIT_CH.map(c => [c, ks.reduce((a, x) => a + x.ult[c], 0) / n]));
       }
       this.sd = k.sd; this.dsd_dsp = k.dsd_dsp; this.casts = k.casts;
       this.sd_active = k.sd_active; this.wd_active = k.wd_active;
+      this.kit_amp = k.kit_amp;            // the kit's average damage amp (item amps stack on it diminishingly)
       this.wd_kit = k.wd; this.md_kit = k.md;
       this.wd_shots = this.wd_gun + k.wd_buff;
       this.wd = this.wd_gun + k.wd;
@@ -263,6 +278,11 @@
         case "hp": add("ehp", (ref.ehp(null, ref.hp + q) - ref.ehp()) * up); break;
         case "hp_pct": add("ehp", (ref.ehp(null, ref.hp + ref.base_hp * q / 100) - ref.ehp()) * up); break;
         case "hp_pct_full": add("ehp", ref.ehp() * q / 100 * Math.min(1.0, uses)); break;
+        case "max_hp_steal": {                     // % of the enemy's max HP per proc, each steal held `dur` s
+          const T = ref.combat;
+          const kept = (!truthy(dur) || T <= dur) ? 0.5 : (dur - dur * dur / (2 * T)) / T;
+          add("ehp", ref.ehp(null, ref.hp + q / 100 * ref.hp * uses * kept) - ref.ehp()); break;
+        }
         case "resist_bullet": case "resist_spirit": case "resist_melee": {
           const t = kind.split("_")[1], r2 = Object.assign({}, ref.resist);
           r2[t] = 1 - (1 - r2[t]) * (1 - q / 100);
@@ -283,6 +303,12 @@
         case "heal_amp": add("heal", q / 100 * ref.heal_base * up); break;
         case "weapon_pct": add("weapon", q / 100 * ref.wd * up); break;
         case "fire_rate_pct": add("weapon", q / 100 * ref.wd_shots * up); break;
+        case "bullet_resist_ignore": {             // q % of bullets ignore the enemy's (the stage's) bullet resist
+          const r = ref.resist.bullet;
+          add("weapon", q / 100 * ref.wd_shots * r / (1 - r) * up); break;
+        }
+        case "damage_amp": { const f = q / 100 * (1 - ref.kit_amp) * up;
+          add("weapon", f * ref.wd); add("spirit", f * ref.sd); add("melee", f * ref.md); break; }
         case "self_damage_pct": add("weapon", q / 100 * ref.wd * up); add("spirit", q / 100 * ref.sd * up); break;
         case "clip_pct": add("clip", q * up); break;
         case "bullet_speed_pct": add("bullet_speed", q * up); break;
@@ -342,7 +368,7 @@
       const A = this.A;
       const it = this.byKey.get(key) || { blocks: [], item_cd: null };
       const ov = this.overrides[key] || {};
-      const skip = new Set(ov.skip || []), remap = ov.remap || {}, trigger = ov.trigger;
+      const skip = new Set(ov.skip || []), remap = ov.remap || {}, pfactor = ov.factor || {}, trigger = ov.trigger;
       const held = isNum(ov.held_minutes) ? ov.held_minutes : null;
       const ch = {}, unmodeled = new Set();
       for (const b of it.blocks) {
@@ -361,7 +387,8 @@
           if (!Object.keys(rule).length) { unmodeled.add(k); continue; }
           const kind = rule.kind;
           if (kind === "ignore") continue;
-          let q = Engine._value(p, ref) * (rule.factor !== undefined ? rule.factor : 1.0);
+          let q = Engine._value(p, ref) * (rule.factor !== undefined ? rule.factor : 1.0)
+            * (pfactor[k] !== undefined ? pfactor[k] : 1.0);
           if (q === 0) continue;
           const d = rule.dur_key ? (pval[rule.dur_key] !== undefined ? pval[rule.dur_key] : null) : dur;
           let up;

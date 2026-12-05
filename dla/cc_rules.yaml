@@ -1,0 +1,381 @@
+# Crowd-control mechanics for the CC model (dla/cc.py): what each status stops, what removes, blocks or
+# shortens it, and which CC every item applies. Strengths and durations are read from the game data
+# through the property keys named here (a number = not in the data). "(confirmed)" = checked in game
+# 2026-12-04/05; "(assumed)" = inferred from the data / descriptions, to be checked.
+
+# ---- what each status does (confirmed) ----------------------------------------------------------------
+# stops: actions the target cannot take. interrupts: breaks channeled abilities.
+statuses:
+  stun:             {stops: [move, primary_fire, abilities, items, melee], interrupts: true}
+  sleep:            {stops: [primary_fire, abilities, items, melee], interrupts: false, note: "can still move, extremely slowly; may wake on damage"}
+  curse:            {stops: [primary_fire, abilities, items], interrupts: true, note: "interrupts, disarms, silences abilities and active items"}
+  silence:          {stops: [abilities], interrupts: false, note: "active items still usable (except sources of curse); passives keep working"}
+  disarm:           {stops: [primary_fire], interrupts: false, note: "also abilities that modify primary fire (Ira Domini, Kinetic Carbine); not weapon-damage abilities without primary fire (Bullet Dance, Consecrating Grenade, Gutshot, Assassinate); abilities and melee still work"}
+  immobilize:       {stops: [move], interrupts: false, note: "can still shoot and cast"}
+  movement_silence: {stops: [movement_abilities, movement_items], interrupts: false}
+  stamina_block:    {stops: [stamina], interrupts: false, note: "cannot use stamina"}
+  stamina_regen_block: {stops: [], interrupts: false, note: "stamina does not recover"}
+  freeze:           {stops: [move, movement_abilities, movement_items], interrupts: false, note: "(confirmed) stops voluntary movement (the target keeps its velocity and slides to a stop, unlike immobilize) and movement abilities; can still shoot and cast. Movement items and not interrupting channels are assumed"}
+  grounded:         {stops: [flight], interrupts: true, note: "(confirmed) pulled out of the air: ends flying abilities (why Phantom Strike is so strong against Vindicta)"}
+  pull:             {stops: [], interrupts: false, note: "displaced to a point (displace)"}
+  slow:             {stops: [], interrupts: false, note: "% move speed"}
+  dash_reduction:   {stops: [], interrupts: false, note: "% ground dash distance"}
+  gravity:          {stops: [], interrupts: false, note: "heavier: shorter jumps, faster falls"}
+  fire_rate_slow:   {stops: [], interrupts: false}
+  damage_output_reduction: {stops: [], interrupts: false}
+  buff_purge:       {stops: [], interrupts: false, note: "removes the target's non-ultimate buffs"}
+
+# Abilities whose primary fire disarm stops beyond the gun itself (confirmed examples) and weapon-damage
+# abilities it does not stop (confirmed examples). Others: gun buffs on primary fire are disarmed.
+disarm_stops_abilities: [ability_priest_weaponswap, citadel_ability_chrono_kinetic_carbine]   # Ira Domini, Kinetic Carbine
+disarm_spares_abilities: [ability_bullet_flurry, ability_priest_flashbang, ability_priest_knockback, citadel_ability_hornet_snipe]   # Bullet Dance, Consecrating Grenade, Gutshot, Assassinate
+
+# ---- debuff (status) resist (confirmed) ------------------------------------------------------------------
+# Shortens the duration of these debuff types; parry stuns are never shortened, and Knockdown's stun is
+# not shortened either (a game bug as of 2026-12-04).
+status_resist:
+  shortens: [bleed, burn, curse, damage_output_reduction, disarm, displace, healing_reduction, immobilize,
+             movement_silence, slow, silence, sleep, stun, time_stop]
+  not_shortened: [parry_stun, knockdown_stun]
+  # our status names -> its debuff types
+  status_types: {stun: stun, sleep: sleep, curse: curse, silence: silence, disarm: disarm, immobilize: immobilize,
+                 movement_silence: movement_silence, slow: slow, dash_reduction: slow, pull: displace,
+                 freeze: immobilize, damage_output_reduction: damage_output_reduction}   # freeze: (assumed)
+
+# A second application of the same item from another player refreshes the debuff; it does not stack
+# (confirmed for Slowing Hex; assumed for every item).
+same_item_application: refresh
+
+# ---- Dispel Magic (confirmed) --------------------------------------------------------------------------
+# Clears all active non-ultimate debuffs on its user at once, from the items and abilities listed here.
+# CC items not listed are not dispellable: Cursed Relic's curse (confirmed), and (unconfirmed) Weighted Shots
+# and Glass Cannon's build-up slow. Divine Barrier removes more (see counters).
+dispel:
+  item: upgrade_reduce_debuff_duration
+  notes:
+    upgrade_target_stun: "only before the stun lands (StunDelay); the stun itself cannot be dispelled"
+    upgrade_phantom_strike: "the target is still pulled to the ground"
+    upgrade_siphon_bullets: "the attacker keeps its health stacks"
+    upgrade_mystic_reverb: "a Dispel during the first proc also clears the second"
+  items:
+    # spirit
+    - upgrade_withering_whip             # Rusted Barrel
+    - upgrade_acolytes_glove             # Spirit Strike
+    - upgrade_bullet_resist_shredder     # Bullet Resist Shredder
+    - upgrade_cold_front                 # Cold Front
+    - upgrade_magic_slow                 # Mystic Slow
+    - upgrade_magic_vulnerability        # Mystic Vulnerability
+    - upgrade_containment                # Slowing Hex
+    - upgrade_spirit_sap                 # Spirit Sap
+    - upgrade_suppressor                 # Suppressor
+    - upgrade_rupture                    # Decay
+    - upgrade_greater_withering_whip     # Disarming Hex
+    - upgrade_target_stun                # Knockdown
+    - upgrade_targeted_silence           # Silence Wave
+    - upgrade_spirit_snatch              # Spirit Snatch
+    - upgrade_arctic_blast               # Arctic Blast
+    - upgrade_escalating_exposure        # Escalating Exposure
+    - upgrade_focus_lens                 # Focus Lens
+    - upgrade_ultimate_burst             # Lightning Scroll
+    - upgrade_mystic_reverb              # Mystic Reverb
+    - upgrade_spirit_burn                # Spirit Burn
+    - upgrade_aoe_root                   # Vortex Web
+    # vitality
+    - upgrade_healbane                   # Healbane
+    - upgrade_boxing_glove               # Lifestrike
+    - upgrade_inhibitor                  # Inhibitor
+    - upgrade_siphon_bullets             # Siphon Bullets
+    - upgrade_phantom_strike             # Phantom Strike
+    # weapon
+    - upgrade_weapon_backstabber         # Stalker
+    - upgrade_slowing_bullets            # Slowing Bullets
+    - upgrade_tech_defense_shredders     # Spirit Shredder
+    - upgrade_headshot_booster2          # Weakening Headshot
+    - upgrade_hollow_point_rounds        # Hollow Point
+    - upgrade_close_quarter_combat       # Point Blank
+    - upgrade_spellslinger_headshots     # Spirit Rend
+    - upgrade_toxic_bullets              # Toxic Bullets
+    - upgrade_capacitor                  # Capacitor
+    - upgrade_banshee_slugs              # Crippling Headshot
+    - upgrade_crushing_fists             # Crushing Fists
+    - upgrade_proc_silence               # Silencer
+  abilities:              # ability key: [hero, name, needs this upgrade tier (0 = always)]
+    citadel_ability_bull_charge: ["Abrams", "Shoulder Charge", 1]
+    ability_fencer_throwblade: ["Apollo", "Disengaging Sigil", 0]
+    ability_fencer_riposte: ["Apollo", "Riposte", 0]
+    ability_baba_bubbling_brew: ["Baba", "Threadsap", 0]
+    ability_baba_hexing_brew: ["Baba", "Baba's Brew", 0]
+    citadel_ability_uppercut: ["Bebop", "Exploding Uppercut", 0]
+    citadel_ability_sticky_bomb: ["Bebop", "Sticky Bomb", 0]
+    citadel_ability_hook: ["Bebop", "Grapple Arm", 1]
+    ability_punkgoat_ult: ["Billy", "Bashdown", 0]
+    ability_punkgoat_blasted: ["Billy", "Blasted", 0]
+    ability_nano_clustergrenade: ["Calico", "Gloom Bombs", 2]
+    ability_unicorn_radiantblast: ["Celeste", "Light Eater", 0]
+    ability_unicorn_prismaticguard: ["Celeste", "Dazzling Trick", 0]
+    ability_deadpack_rocketeer: ["Deadman Danny", "Chimera Mk1", 0]
+    ability_deadpack_flamethrower: ["Deadman Danny", "Jettison Fuel", 0]
+    drifter_blood_blast: ["Drifter", "Rend", 3]
+    drifter_shadow_mark: ["Drifter", "Stalker's Mark", 0]
+    citadel_ability_stomp: ["Dynamo", "Kinetic Pulse", 0]
+    ability_necro_hauntingskull: ["Graves", "Jar of Dead", 2]
+    ability_necro_zombiewall: ["Graves", "Grasping Hands", 0]
+    ability_necro_fear: ["Graves", "Essence Theft", 0]
+    ability_power_jump: ["Grey Talon", "Rain of Arrows", 1]
+    ability_immobilize_trap: ["Grey Talon", "Spirit Snare", 0]
+    ability_sleep_dagger: ["Haze", "Sleep Dagger", 1]
+    ability_stacking_damage: ["Haze", "Fixation", 0]
+    ability_explosive_barrel: ["Holliday", "Powder Keg", 0]
+    ability_crackshot: ["Holliday", "Crackshot", 0]
+    ability_incendiary_projectile: ["Infernus", "Napalm", 0]
+    ability_flame_dash: ["Infernus", "Flame Dash", 0]
+    ability_afterburn: ["Infernus", "Afterburn", 0]
+    citadel_ability_tengu_urn: ["Ivy", "Entangling Thorns", 0]
+    citadel_ability_tengu_stone_form: ["Ivy", "Stone Form", 0]
+    ability_ice_grenade: ["Kelvin", "Frost Grenade", 0]
+    ability_icebeam: ["Kelvin", "Arctic Beam", 0]
+    ability_life_drain: ["Lady Geist", "Life Drain", 0]
+    ability_blood_shards: ["Lady Geist", "Malice", 0]
+    citadel_ability_lash_down_strike: ["Lash", "Ground Strike", 2]
+    ability_lash_flog: ["Lash", "Flog", 1]
+    citadel_ability_fissure_wall: ["McGinnis", "Spectral Wall", 0]
+    ability_vampirebat_lovebites: ["Mina", "Love Bites", 0]
+    mirage_fire_beetles: ["Mirage", "Fire Scarabs", 0]
+    mirage_tornado: ["Mirage", "Dust Devil", 0]
+    mirage_sand_phantom: ["Mirage", "Djinn's Mark", 0]
+    ability_intimidate: ["Mo & Krill", "Scorn", 3]
+    ability_burrow: ["Mo & Krill", "Burrow", 0]
+    ability_throw_sand: ["Mo & Krill", "Sand Blast", 0]
+    ability_bookworm_dragonfire: ["Paige", "Bookwyrm", 0]
+    ability_bookworm_aoemagic: ["Paige", "Captivating Read", 0]
+    citadel_ability_chrono_pulse_grenade: ["Paradox", "Pulse Grenade", 0]
+    citadel_ability_chrono_time_wall: ["Paradox", "Time Wall", 0]
+    citadel_ability_chrono_kinetic_carbine: ["Paradox", "Kinetic Carbine", 0]
+    synth_barrage: ["Pocket", "Barrage", 0]
+    synth_pulse: ["Pocket", "Enchanter's Satchel", 3]
+    ability_ratking_scrap_grenade: ["Rat King", "Scrap Grenade", 0]
+    ability_ratking_ratnibble: ["Rat King", "Rat Swarm", 0]
+    ability_familiar_ability02: ["Rem", "Pillow Toss", 0]
+    citadel_ability_lightning_ball: ["Seven", "Lightning Ball", 2]
+    citadel_ability_static_charge: ["Seven", "Static Charge", 0]
+    ability_power_surge: ["Seven", "Power Surge", 3]
+    citadel_ability_shiv_dagger: ["Shiv", "Serrated Knives", 0]
+    citadel_ability_shiv_dash: ["Shiv", "Slice and Dice", 0]
+    ability_werewolf_kickflip: ["Silver", "Boot Kick", 0]
+    ability_werewolf_netshot: ["Silver", "Entangling Bola", 0]
+    ability_werewolf_maulingleap: ["Silver", "Mauling Leap", 0]
+    ability_werewolf_cripplingslash: ["Silver", "Tail Whack", 0]
+    ability_magician_magicbolt: ["Sinclair", "Vexing Bolt", 1]
+    ability_chessmaster_throwbishop: ["Solomon", "Setup Bishop", 0]
+    ability_chessmaster_forkpiece: ["Solomon", "Rook Battery", 0]
+    ability_doorman_bomb: ["The Doorman", "Call Bell", 0]
+    ability_doorman_luggage_cart: ["The Doorman", "Luggage Cart", 0]
+    ability_priest_flashbang: ["Venator", "Consecrating Grenade", 0]
+    ability_priest_beartrap: ["Venator", "Hex-Lined Snap Trap", 0]
+    ability_frank_shocktarget2: ["Victor", "Pain Battery", 1]
+    ability_frank_painaura: ["Victor", "Aura of Suffering", 1]
+    citadel_ability_hornet_chain: ["Vindicta", "Stake", 0]
+    citadel_ability_hornet_sting: ["Vindicta", "Crow Familiar", 0]
+    ability_artist_rollingprojectile: ["Violet", "Flow State", 0]
+    ability_artist_tether: ["Violet", "Still Life", 0]
+    viscous_goo_grenade: ["Viscous", "Splatter", 0]
+    viscous_telepunch: ["Viscous", "Puddle Punch", 0]
+    ability_viper_debuffdagger: ["Vyper", "Screwjab Dagger", 0]
+    ability_viper_venom: ["Vyper", "Lethal Venom", 0]
+    ability_warden_crowd_control: ["Warden", "Alchemical Flask", 0]
+    ability_warden_lock_down: ["Warden", "Binding Word", 0]
+    citadel_ability_card_toss: ["Wraith", "Card Trick", 0]
+    citadel_ability_power_slash: ["Yamato", "Power Slash", 1]
+    citadel_ability_flying_strike: ["Yamato", "Flying Slash", 0]
+    citadel_ability_healing_slash: ["Yamato", "Crimson Slash", 0]
+
+# ---- items that remove, block, prevent or shorten CC ------------------------------------------------------
+# answer: true = bought to answer CC (the counter-response model follows these)
+counters:
+  upgrade_reduce_debuff_duration: {kind: cleanse_self, answer: true, removes: dispellable, note: "Dispel Magic: once per cooldown, clears everything dispellable active at that moment"}
+  upgrade_divine_barrier: {kind: cleanse_ally, answer: true, removes: all_but_stun, ultimates: true, ally: true, note: "Divine Barrier (confirmed): removes every debuff on the target, self or an ally, including ultimate debuffs and curse; per its card not a stun already landed. Cooldown halved when cast on someone else. A stronger Dispel Magic"}
+  upgrade_unstoppable: {kind: immunity, answer: true, immune_to: [stun, silence, sleep, immobilize, disarm], duration_key: AbilityDuration, note: "cannot be used while stunned or slept; also +StatusResistancePercent passive"}
+  upgrade_counterspell: {kind: block, answer: true, window_key: SpellParryDuration, note: "a timed spell parry: blocks the damage and effects of an enemy ability or item, including instant casts (which must be predicted) and single-target ultimates"}
+  upgrade_debuff_reducer: {kind: status_resist, answer: true, key: StatusResistancePercent}
+  upgrade_spellbreaker: {kind: status_resist, key: StatusResistancePercent}
+  upgrade_unstoppable_passive: {kind: status_resist, item: upgrade_unstoppable, key: StatusResistancePercent}
+  upgrade_blood_tribute: {kind: status_resist, key: StatusResistancePercent, note: "while toggled on"}
+  upgrade_weighted_shots: {kind: status_resist, key: StatusResistancePercent}
+  upgrade_fervor: {kind: status_resist, key: FervorStatusResistancePercent, note: "Frenzy: below its health threshold"}
+  upgrade_discord: {kind: status_resist_ally, key: StatusResistancePercent, note: "Scourge: on the target ally; also shortens its existing debuffs"}
+  upgrade_cardio_calibrator: {kind: slow_resist, answer: true, key: SlowResistancePercent}
+  upgrade_fleetfoot_boots: {kind: slow_resist, key: SlowResistancePercent, note: "mainly an ammo item: no ammo is spent while sliding and it lengthens slides; not a movement item"}
+  upgrade_juggernaut: {kind: slow_resist, key: SlowResistancePercent}
+  upgrade_magic_carpet: {kind: slow_immunity, note: "immune to slows while flying"}
+  upgrade_vex_barrier: {kind: barrier_on_cc, note: "Reactive Barrier: a barrier when stunned, chained, immobilized, slept or silenced"}
+
+# Counterspell must be timed, so its value depends on skill: the share of its blocking value realised, by
+# bracket (adjustable). Instant casts (no cast delay or projectile to react to) are blocked this much less
+# often. One block per cooldown, saved for the most valuable blockable enemy cast in the fight (an ult before
+# a hex), so its value against one threat is not additive over all of them.
+counterspell:
+  skill_by_bracket: {Sentinel-Ritualist: 0.4, Emissary-Phantom: 0.55, Ascendant+: 0.7}
+  skill_default: 0.5
+  instant_cast_factor: 0.35
+  allocation: best_threat
+
+# Items that movement silence stops (assumed from their descriptions). Fleetfoot is left out: its active is
+# move speed and slow resist, and its value is slide length (ammo), not an escape.
+movement_items: [upgrade_warp_stone, upgrade_rocket_booster, upgrade_magic_carpet, upgrade_phantom_strike]
+
+# ---- CC per item -------------------------------------------------------------------------------------------
+# delivery: unit (targeted active) | skillshot | aoe_self (around the caster) | aoe_target (thrown / placed) |
+#           on_hit (bullet build-up or proc) | on_ability | on_ultimate | on_melee | aura | on_damaged
+# effects:  status: {dur: key|s, pct: key|%, delay: key|s (lands this long after the cast and lasts dur),
+#                    after: key|s (part of dur covered by a stronger status: effective dur - after),
+#                    status_resist: false (not shortened), ...}
+# instant:  true = no cast delay or travel to react to (hard to Counterspell)
+items:
+  upgrade_containment:              # Slowing Hex
+    delivery: unit
+    effects:
+      slow: {pct: SlowPercent, dur: AbilityDuration}
+      movement_silence: {dur: AbilityDuration}
+      dash_reduction: {pct: GroundDashReductionPercent, dur: AbilityDuration}
+      gravity: {dur: AbilityDuration}
+    note: does not stop stamina
+  upgrade_greater_withering_whip:   # Disarming Hex
+    delivery: unit
+    effects:
+      disarm: {dur: AbilityDuration}
+  upgrade_aoe_root:                 # Vortex Web
+    delivery: aoe_target
+    effects:
+      pull: {}
+      immobilize: {dur: TetherDuration}
+      slow: {pct: SlowPercent, dur: AbilityDuration, after: TetherDuration}
+      dash_reduction: {pct: GroundDashReductionPercent, dur: AbilityDuration, after: TetherDuration}
+      movement_silence: {dur: AbilityDuration}
+    note: "(confirmed) pulls every enemy within CaptureRadius to the centre (guaranteed) and immobilizes them for TetherDuration; for the rest of AbilityDuration they can walk out but are slowed, dash less and cannot use movement abilities (Slowing Hex's effects)"
+  upgrade_phantom_strike:           # Phantom Strike
+    delivery: unit
+    instant: true
+    effects:
+      grounded: {}
+      disarm: {dur: SlowDuration}
+      slow: {pct: SlowPercent, dur: SlowDuration}
+    self_risk: teleports the caster to the target
+    note: "(confirmed) every debuff lasts SlowDuration (3 s); impact damage scales 0.93 x spirit"
+  upgrade_target_stun:              # Knockdown
+    delivery: unit
+    effects:
+      stun: {dur: StunDuration, delay: StunDelay, airborne_bonus: MaxBonusDuration, status_resist: false}
+      gravity: {dur: StunDuration}
+    note: "dispellable only during StunDelay; status resist does not shorten the stun (game bug)"
+  upgrade_glitch:                   # Cursed Relic
+    delivery: unit
+    effects:
+      curse: {dur: AbilityDuration}
+      buff_purge: {}
+    self_cost: {damage_output_pct: OutgoingDamagePenaltyPercent, dur: AbilityDuration}
+    note: "(confirmed) not dispellable (Divine Barrier removes it). The answer to a carry; usually bought by supports, whose own damage penalty costs little"
+  upgrade_capacitor:                # Capacitor
+    delivery: skillshot
+    effects:
+      slow: {pct: MaxSlowPercent, dur: SlowDuration, fading: true}
+      stamina_block: {dur: SlowDuration}
+      movement_silence: {dur: SlowDuration}
+    note: "(confirmed) the stamina block and movement silence last as long as the slow"
+  upgrade_targeted_silence:         # Silence Wave
+    delivery: skillshot
+    effects:
+      silence: {dur: AbilityDuration}
+    note: an expanding wave (hits several); does not interrupt channels
+  upgrade_focus_lens:               # Focus Lens
+    delivery: unit
+    effects:
+      silence: {dur: AbilityDuration}
+  upgrade_arctic_blast:             # Arctic Blast
+    delivery: aoe_self
+    effects:
+      freeze: {dur: FreezeDuration}
+      slow: {pct: SlowPercent, dur: SlowDuration, after: FreezeDuration}
+      stamina_regen_block: {dur: SlowDuration}
+    note: "(confirmed) the slow (Cold Front's) starts with the freeze, so it runs SlowDuration - FreezeDuration after the thaw"
+  upgrade_cold_front:               # Cold Front
+    delivery: aoe_self
+    effects:
+      slow: {pct: MovementSpeedSlow, dur: AbilityDuration}
+  upgrade_magic_slow:               # Mystic Slow
+    delivery: on_ability
+    effects:
+      slow: {pct: MovementSpeedSlow, dur: AbilityDuration}
+      dash_reduction: {pct: GroundDashReductionPercent, dur: AbilityDuration}
+  upgrade_mystic_reverb:            # Mystic Reverb
+    delivery: on_ability
+    effects:
+      slow: {pct: MovementSpeedSlow, dur: 6}
+    note: "(confirmed) two procs of 3 s: on the imbued ability's hit and at the delayed explosion DelayDuration later (6 s in all); a Dispel during the first clears both"
+  upgrade_proc_silence:             # Silencer
+    delivery: on_hit
+    effects:
+      silence: {dur: SilenceDuration, immunity_after: ImmunityDuration}
+  upgrade_ultimate_burst:           # Lightning Scroll
+    delivery: on_ultimate
+    effects:
+      slow: {pct: SlowPercent, dur: AbilityDuration}
+      stun: {dur: StunDuration, delay: DelayBeforeStun}
+  upgrade_crushing_fists:           # Crushing Fists
+    delivery: on_melee
+    effects:
+      stun: {dur: StunDuration, at_stacks: MaxStacks}
+  upgrade_slowing_bullets:          # Slowing Bullets
+    delivery: on_hit
+    effects:
+      slow: {pct: SlowPercent, dur: SlowDuration}
+      dash_reduction: {pct: GroundDashReductionPercent, dur: SlowDuration}
+  upgrade_weighted_shots:           # Weighted Shots
+    delivery: on_hit
+    effects:
+      slow: {pct: SlowPercent, dur: SlowDuration}
+      dash_reduction: {pct: GroundDashReductionPercent, dur: SlowDuration}
+  upgrade_glass_cannon:             # Glass Cannon
+    delivery: on_hit
+    effects:
+      slow: {pct: SlowPercent, dur: SlowDuration}
+    note: "(unconfirmed) a build-up slow in the data that the description does not mention"
+  upgrade_close_quarter_combat:     # Point Blank
+    delivery: on_hit
+    effects:
+      slow: {pct: SlowPercent, dur: SlowDuration}
+    note: within CloseRangeBonusDamageRange
+  upgrade_boxing_glove:             # Lifestrike
+    delivery: on_melee
+    effects:
+      slow: {pct: SlowPercent, dur: SlowDuration}
+  upgrade_withering_whip:           # Rusted Barrel
+    delivery: unit
+    effects:
+      fire_rate_slow: {pct: FireRateSlow, dur: AbilityDuration}
+  upgrade_suppressor:               # Suppressor
+    delivery: on_ability
+    effects:
+      fire_rate_slow: {pct: FireRateSlow, dur: AbilityDuration}
+  upgrade_bullet_armor_reduction_aura:   # Hunter's Aura
+    delivery: aura
+    effects:
+      fire_rate_slow: {pct: FireRateSlow}
+  upgrade_juggernaut:               # Juggernaut
+    delivery: on_damaged
+    effects:
+      fire_rate_slow: {pct: FireRateSlow, dur: FireRateSlowDuration}
+  upgrade_colossus:                 # Colossus
+    delivery: aura
+    effects:
+      slow: {pct: SlowPercent, dur: AbilityDuration}
+      dash_reduction: {pct: GroundDashReductionPercent, dur: AbilityDuration}
+    note: around the caster while active
+  upgrade_rocket_booster:           # Majestic Leap
+    delivery: aoe_self
+    effects:
+      slow: {pct: SlowPercent, dur: SlowDuration}
+    note: on landing
+  upgrade_inhibitor:                # Inhibitor
+    delivery: on_hit
+    effects:
+      damage_output_reduction: {pct: OutgoingDamagePenaltyPercent, dur: DebuffDuration}

@@ -82,7 +82,7 @@ DURATION_KEYS = {"AbilityDuration", "BuffDuration", "DebuffDuration", "SlowDurat
 # kinds that happen once per activation (value x uses) rather than being "up" a share of the fight
 INSTANT = {"heal", "heal_pct_hp", "recovery_heal", "barrier", "spirit_dmg", "spirit_pct_hp", "bullet_proc",
            "bullet_proc_pct", "stun_s", "silence_s", "disarm_s", "hp_pct_full", "immune_bullet_s", "immune_all_s",
-           "spirit_amp_proc"}
+           "spirit_amp_proc", "max_hp_steal"}
 OVER_DURATION = {"spirit_dps", "spirit_pct_hp_dps", "slow", "reflect_bullet", "reflect_spirit"}
 HERO_FIELDS = ["max_health", "ls_hp", "ls_sp", "ls_dps", "ls_bullet", "dps", "bullet", "bps", "rps", "clip", "reload",
                "melee", "light", "heavy", "ls_light", "ls_heavy"]
@@ -152,7 +152,9 @@ def digest_ability(key: str, raw: dict, slot: int, rule: dict | None, desc: str 
     rule = rule or {}
     props = {k: _vs(v) for k, v in raw.items() if k != "Upgrades"}
     props = {k: v for k, v in props.items() if v[0] is not None}
-    env = {k: v[0] for k, v in props.items()} | (rule.get("vars") or {})
+    env = {k: v[0] for k, v in props.items()}
+    env |= {f"{k}_{n}": v[i] for k, v in props.items() for i, n in ((1, "spirit"), (2, "weapon")) if v[i]}
+    env |= rule.get("vars") or {}
     cd = props.get("AbilityCooldown", (None,))[0]
     charges = props.get("AbilityCharges", (1,))[0] or 1
     dur = next((props[k][0] for k in ABIL_DUR if props.get(k, (0,))[0]), None)
@@ -461,9 +463,10 @@ def ability_out(ab: dict, sp: float, g: dict, A: dict) -> dict:
                 buff=buff_cast * uses + buff_fl)
 
 
-def add_amps(x: dict, dmg_ps: float, share: dict, g: dict, A: dict):
+def add_amps(x: dict, dmg_ps: float, share: dict, g: dict, A: dict, f: float = 1.0):
     """Damage amps / team buffs / damage reduction of one ability, in damage and healing terms:
-    damage: +pct % of (the hero's own damage per second, standing in for each ally's) x window x heroes;
+    damage: +pct % of (the hero's own damage per second, standing in for each ally's) x window x heroes,
+    x f (the kit's diminishing-stacking factor, see amp_levels);
     defense: pct % of the incoming damage per second x window x heroes, as healing."""
     T = A["combat_s"]
     dst = x["fl"] if x["passive"] else x["pc"]
@@ -472,9 +475,25 @@ def add_amps(x: dict, dmg_ps: float, share: dict, g: dict, A: dict):
         if a["kind"] == "defense":
             dst["heal"] += a["pct"] / 100 * g["incoming_dps"] * w * a["targets"]
         else:
-            extra = a["pct"] / 100 * dmg_ps * w * a["targets"]
+            extra = a["pct"] / 100 * dmg_ps * w * a["targets"] * f
             for c in DMG_CH:
                 dst[c] += extra * share[c]
+
+
+def amp_levels(abs_: list, A: dict) -> tuple[float, float]:
+    """Damage amps stack diminishingly (all damage types since 2026-11-26): the kit's average amp over a fight
+    is 1 - prod(1 - level_i), level_i = pct x the share of the fight it is up, not the sum of the levels.
+    -> (kit amp level, factor that scales the linear amp extras to it)."""
+    T = A["combat_s"]
+    lv = []
+    for x in abs_:
+        for a in x["ab"]["amp"]:
+            if a["kind"] != "defense":
+                w = min(a["window"] if a["window"] else T, T)
+                lv.append(a["pct"] / 100 * min(1.0, w * (1.0 if x["passive"] else x["uses"]) / T))
+    lin = sum(lv)
+    tot = 1 - float(np.prod([1 - v for v in lv])) if lv else 0.0
+    return tot, (tot / lin if lin > 0 else 1.0)
 
 
 def score_of(pc: dict, A: dict, cc_eq: float) -> float:
@@ -499,8 +518,9 @@ def kit_stats(abilities: list, sp: float, g: dict, A: dict, cc_eq: float, ults: 
         tot = sum(d.values()) or 1.0
         return tot / T, {c: d[c] / tot for c in DMG_CH}
     dmg_ps, share = base_damage(abs_)
+    kit_amp, amp_f = amp_levels(abs_, A)
     for x in abs_:                            # pass 2: amps / team buffs on the hero's own damage rate
-        add_amps(x, dmg_ps, share, g, A)
+        add_amps(x, dmg_ps, share, g, A, amp_f)
     for x in abs_:                            # pass 3: an ult that copies an enemy's (Sinclair)
         if x["ab"]["copy_ult"] is not None and ults:
             cands = []
@@ -551,7 +571,8 @@ def kit_stats(abilities: list, sp: float, g: dict, A: dict, cc_eq: float, ults: 
     for i, r in enumerate(rows):
         r["echo"] = i == echo_i
     return dict(sd=tot["spirit"], wd=tot["weapon"], md=tot["melee"], sd_active=act["spirit"], wd_active=act["weapon"],
-                wd_buff=wd_buff, dsd_dsp=dsp, casts=casts, echo=echo, ult=ult, ult_uses=ult_uses, rows=rows)
+                wd_buff=wd_buff, dsd_dsp=dsp, casts=casts, echo=echo, ult=ult, ult_uses=ult_uses, rows=rows,
+                kit_amp=kit_amp)
 
 
 class Ref:
@@ -591,11 +612,13 @@ class Ref:
                 ks.append(kit_stats(h["abilities"], sp, gh, A, cc_eq, ults_of(h["name"])))
             n = len(ks)
             k = {f: sum(x[f] for x in ks) / n
-                 for f in ("sd", "wd", "md", "sd_active", "wd_active", "wd_buff", "dsd_dsp", "casts", "ult_uses")}
+                 for f in ("sd", "wd", "md", "sd_active", "wd_active", "wd_buff", "dsd_dsp", "casts", "ult_uses",
+                           "kit_amp")}
             k.update(echo={c: sum(x["echo"][c] for x in ks) / n for c in KIT_CH},
                      ult={c: sum(x["ult"][c] for x in ks) / n for c in KIT_CH}, rows=None)
         self.sd, self.dsd_dsp, self.casts = k["sd"], k["dsd_dsp"], k["casts"]   # spirit dmg per fight, per SP
         self.sd_active, self.wd_active = k["sd_active"], k["wd_active"]          # from cast abilities only
+        self.kit_amp = k["kit_amp"]          # the kit's own average damage amp (item amps stack on it diminishingly)
         self.wd_kit, self.md_kit = k["wd"], k["md"]
         self.wd_shots = self.wd_gun + k["wd_buff"]   # bullets fired per fight (gun + ability gun buffs)
         self.wd = self.wd_gun + k["wd"]       # weapon damage per fight: bullets + weapon-scaled ability damage
@@ -672,6 +695,12 @@ class Engine:
             ch["ehp"] += (ref.ehp(hp=ref.hp + ref.base_hp * q / 100) - ref.ehp()) * up
         elif kind == "hp_pct_full":
             ch["ehp"] += ref.ehp() * q / 100 * min(1.0, uses)
+        elif kind == "max_hp_steal":
+            # q % of the enemy's max HP (the same-stage reference) stolen per proc, each steal held `dur` s.
+            # Steals arrive evenly over the fight: on average this share of them is held during it.
+            T = ref.combat
+            kept = 0.5 if not dur or T <= dur else (dur - dur * dur / (2 * T)) / T
+            ch["ehp"] += ref.ehp(hp=ref.hp + q / 100 * ref.hp * uses * kept) - ref.ehp()
         elif kind in ("resist_bullet", "resist_spirit", "resist_melee"):
             t = kind.split("_")[1]
             r2 = dict(ref.resist)
@@ -708,6 +737,14 @@ class Engine:
             ch["weapon"] += q / 100 * ref.wd * up
         elif kind == "fire_rate_pct":                 # fire rate / pellets / reload: bullets only
             ch["weapon"] += q / 100 * ref.wd_shots * up
+        elif kind == "bullet_resist_ignore":          # q % of bullets ignore the enemy's bullet resist (the stage's)
+            r = ref.resist["bullet"]
+            ch["weapon"] += q / 100 * ref.wd_shots * r / (1 - r) * up
+        elif kind == "damage_amp":                    # q % more of all own damage while up; amps stack
+            f = q / 100 * (1 - ref.kit_amp) * up        # diminishingly with the kit's (since 2026-11-26)
+            ch["weapon"] += f * ref.wd
+            ch["spirit"] += f * ref.sd
+            ch["melee"] += f * ref.md
         elif kind == "self_damage_pct":
             ch["weapon"] += q / 100 * ref.wd * up
             ch["spirit"] += q / 100 * ref.sd * up
@@ -800,7 +837,7 @@ class Engine:
         A = self.A
         it = self.by_key.get(key) or {"blocks": [], "item_cd": None}
         ov = self.overrides.get(key) or {}
-        skip, remap = set(ov.get("skip") or []), ov.get("remap") or {}
+        skip, remap, pfactor = set(ov.get("skip") or []), ov.get("remap") or {}, ov.get("factor") or {}
         trigger = ov.get("trigger")
         held = ov.get("held_minutes") if isinstance(ov.get("held_minutes"), (int, float)) else None
         ch = defaultdict(float)
@@ -828,7 +865,7 @@ class Engine:
                 kind = rule["kind"]
                 if kind == "ignore":
                     continue
-                q = self._value(p, ref) * rule.get("factor", 1.0)
+                q = self._value(p, ref) * rule.get("factor", 1.0) * pfactor.get(k, 1.0)
                 if q == 0:
                     continue
                 d = pval.get(rule["dur_key"]) if rule.get("dur_key") else dur

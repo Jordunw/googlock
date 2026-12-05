@@ -19,7 +19,6 @@ import logging
 
 import numpy as np
 import pandas as pd
-from sklearn.linear_model import Ridge
 
 from ..gamedata import GameData
 from .common import Store
@@ -94,6 +93,19 @@ def hero_profiles(st: Store, g: GameData) -> pd.DataFrame:
     return df
 
 
+def loo_ridge(X: np.ndarray, y: np.ndarray, w: np.ndarray, alpha: float) -> np.ndarray:
+    """Leave-one-out predictions of a weighted ridge with an unpenalized intercept (sklearn Ridge), from one
+    fit: dropping row i = zeroing its weight, so by Sherman-Morrison y_-i = (yhat_i - h_ii y_i) / (1 - h_ii),
+    h_ii = w_i x_i' A^-1 x_i, A = X'WX + alpha (intercept unpenalized). Exact, not an approximation."""
+    Xa = np.hstack([np.ones((len(X), 1)), X])
+    pen = np.full(Xa.shape[1], float(alpha))
+    pen[0] = 0.0
+    Ai = np.linalg.pinv(Xa.T @ (Xa * w[:, None]) + np.diag(pen))
+    yhat = Xa @ (Ai @ (Xa.T @ (w * y)))
+    h = w * np.einsum("ij,jk,ik->i", Xa, Ai, Xa)
+    return (yhat - h * y) / (1 - h)
+
+
 def hero_item_fit(st: Store, prof: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     he = pd.read_parquet(st.results / "hero_item_effects.parquet")
     feats = [c for c in prof.columns if c not in ("hero_id", "hero", "games")]
@@ -110,13 +122,8 @@ def hero_item_fit(st: Store, prof: pd.DataFrame, cfg: dict) -> pd.DataFrame:
         X = P.loc[g.hero_id].to_numpy()
         y = g.hero_specific.to_numpy()
         w = 1 / (g.hero_specific_sd.to_numpy() ** 2 + 1e-6)
-        pred = np.empty(len(g))
-        for i in range(len(g)):   # leave-one-hero-out: a hero's prediction ignores its own data
-            m = np.ones(len(g), bool)
-            m[i] = False
-            r = Ridge(alpha=cfg["ridge_alpha"]).fit(X[m], y[m], sample_weight=w[m])
-            pred[i] = r.predict(X[i:i + 1])[0]
-        g["fit_predicted"] = pred
+        # leave-one-hero-out: a hero's prediction ignores its own data
+        g["fit_predicted"] = loo_ridge(X, y, w, cfg["ridge_alpha"])
         out.append(g)
     df = pd.concat(out, ignore_index=True)
     # buy-rate percentile among heroes for this item (low = rarely bought on this hero)

@@ -82,6 +82,7 @@ th.sorted { color: var(--ink); }
 th:first-child, td:first-child, th.l, td.l { text-align: left; }
 tbody tr:hover td { background: var(--chip); }
 td.dim { color: var(--muted); }
+td.dim .pos, td.dim .negv { color: inherit; }
 .compact th, .compact td { padding-inline: 5px; }
 .compact .flag { margin-left: 0; }
 .rowcount { color: var(--muted); font-size: 12px; margin-top: 6px; }
@@ -128,6 +129,19 @@ details.model[open] summary h2::before { content: "▾ "; }
 .metagrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 220px), 1fr)); gap: 8px; }
 .metacard { border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 12.5px; }
 .metacard ol { margin: 4px 0 0; padding-left: 18px; }
+.bld { margin: 6px 0 0; padding-left: 22px; }
+.bld li { margin: 5px 0; }
+.bld .swp { display: block; font-size: 12px; color: var(--ink-2); margin-left: 2px; }
+.bld .ctr { color: var(--accent); }
+.archs { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); gap: 16px; }
+.chl { margin: 4px 0 2px; padding-left: 16px; font-size: 12px; color: var(--ink-2); }
+.chl li { margin: 1px 0; }
+.chl .d1 { color: var(--good); } .chl .d-1 { color: var(--neg); } .chl .dg { color: var(--muted); }
+details.chg summary { cursor: pointer; color: var(--ink-2); }
+.ccfacts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr)); gap: 10px; }
+.ccfacts .cchead { font-size: 15px; font-weight: 600; color: var(--ink); margin: 2px 0; }
+.ccfacts .cchead.none { color: var(--muted); font-weight: 400; }
+.ccfacts p { margin: 2px 0 6px; color: var(--ink-2); }
 .chip { display: inline-block; font-size: 11px; padding: 0 6px; border-radius: 99px; background: var(--chip); color: var(--ink-2);
         border: 1px solid var(--border); margin-left: 6px; }
 
@@ -191,6 +205,10 @@ svg text.axt { fill: var(--muted); }
 <section id="tab-counters" hidden></section>
 <section id="tab-counterbuy" hidden></section>
 <section id="tab-impact" hidden></section>
+<section id="tab-cc" hidden></section>
+<section id="tab-builds" hidden></section>
+<section id="tab-abilities" hidden></section>
+<section id="tab-patch" hidden></section>
 <section id="tab-value" hidden></section>
 <section id="tab-fits" hidden></section>
 <section id="tab-matchups" hidden></section>
@@ -435,8 +453,8 @@ const flags = r => (r.underused_proven ? '<span class="flag" title="Clearly posi
 
 // ---------- tabs
 const TABS = [["overview", "Overview"], ["heroes", "Heroes"], ["items", "Items"], ["counters", "Item counters"], ["counterbuy", "Counterbuy planner"],
-              ["impact", "Item impact"], ["value", "Item value"], ["fits", "Hero × Item"], ["matchups", "Hero matchups"],
-              ["profiles", "Playstyle profiles"], ["method", "Method"]];
+              ["impact", "Item impact"], ["cc", "Crowd control"], ["builds", "Builds"], ["abilities", "Ability builds"], ["value", "Item value"], ["fits", "Hero × Item"],
+              ["matchups", "Hero matchups"], ["profiles", "Playstyle profiles"], ["patch", "Patch changes"], ["method", "Method"]];
 const tabsEl = document.getElementById("tabs");
 tabsEl.innerHTML = TABS.map(([k, l]) => `<button role="tab" data-t="${k}" aria-selected="${k === state.tab}">${l}</button>`).join("");
 tabsEl.onclick = e => { const b = e.target.closest("button"); if (!b) return; state.tab = b.dataset.t; render(); };
@@ -472,7 +490,7 @@ function renderOverview(el) {
     .map(r => ({ ...r, kor: Math.exp(r.off_lor), score: r.delta_shrunk / (r.delta_shrunk_sd || 1) + r.off_lor / (r.off_lor_sd || 1) }));
   table(el.querySelector("#ov2"), hc, [
     TIER_COL("extra effect (all item × enemy pairs)"), { key: "item", label: "Item", l: 1 }, { key: "enemy", label: "vs", l: 1 },
-    { key: "delta_shrunk", label: "Extra effect", fmt: pp, bar: 1 }, { key: "kor", label: "Kill odds", fmt: ratio, tip: "Odds that a kill by a holder is on this hero, vs non-holders (same match & time)" },
+    { key: "delta_shrunk", label: "Extra effect", fmt: pp, bar: 1 }, { key: "kor", label: "Kill share", fmt: ratio, tip: "Kills by holders on this hero vs non-holders (same match & time), each against what their hero and lane predict" },
     { key: "score", label: "Score", fmt: v => num(v, 1), tip: "Sum of the two z-scores" }], { sort: "score", height: H });
 
   const allF = inScope("hero_item_fit");
@@ -620,14 +638,16 @@ function renderCounters(el) {
         <button data-m="general" aria-pressed="${state.ctMode === "general"}">General (all enemies)</button></div>
         ${labelToggle("counters", "items")}<span class="sub">Point size = purchases</span><span class="grow"></span>${tierLegend()}</div><div id="csc"></div></div>
     <div class="card"><h2>What counters ${esc(name)}?</h2><p class="why">Items ranked by how much more they are worth when ${esc(name)} is on the enemy team, with the kill-share check.</p><div id="ctb"></div>
-    <p class="note">Kill odds: among kills by holders vs non-holders on the same side, same match and 5-minute window, the odds the victim is this hero (×1 = no preference). Protection: among deaths of holders vs non-holders, the odds the killer is this hero (below ×1 = the item protects against them).
-    ${esc(name)} dmg / heal Δ: what happens to the enemy's own output right after you buy (stats interval before vs after), compared with buying another item of the same tier at the same time; unlike the win effect it does not suffer from counter-buys being made from behind. CC is not recorded in the match data.</p></div>`;
+    <p class="note">Kill share: kills on this hero by holders vs non-holders on the same side, same match and 5-minute window, each against the kills their hero and lane predict (who a hero usually kills, and lane opponents early on), so ×1 = no preference. Protection: deaths of holders to this hero vs non-holders, against the same kind of expectation (below ×1 = the item protects against them).
+    Time to die / to kill: the time from first damage to the kill in deaths between holders and ${esc(name)}, beyond the item's general effect and ${esc(name)}'s (a pair-level measure, after both players' souls).
+    ${esc(name)} dmg / heal Δ: what happens to the enemy's own output (to all players, so a weak signal) right after you buy (stats interval before vs after), compared with buying another item of the same tier at the same time; unlike the win effect it does not suffer from counter-buys being made from behind. CC is not recorded in the match data.</p></div>`;
   combo(el.querySelector("#ch"), heroList(), sel, v => { state.counterHero = v; renderCounters(el); }, { label: "Enemy hero" });
   el.querySelector("#cmode").onclick = e => { const b = e.target.closest("button"); if (!b) return; state.ctMode = b.dataset.m; renderCounters(el); };
   const hid = Number(sel);
   const ie = new Map(inScope("item_effects").map(r => [r.item_id, r]));
   const d = withTiers(inScope("item_counters").filter(r => r.enemy_hero === hid).map(r => ({
     ...r, kor: r.off_lor != null ? Math.exp(r.off_lor) : null, dor: r.def_lor != null ? Math.exp(r.def_lor) : null,
+    ttd: r.dttk != null ? Math.expm1(r.dttk) : null, ttk: r.ottk != null ? Math.expm1(r.ottk) : null,
     median_buy_min: ie.get(r.item_id)?.median_buy_min, slot: ie.get(r.item_id)?.slot })), r => r.delta_shrunk);
 
   const general = state.ctMode === "general";
@@ -649,7 +669,8 @@ function renderCounters(el) {
     xTick: minTick, yTick: ppTick, xTitle: "Typical purchase time (median minute)", yTitle: general ? "Item effect, pp" : `Effect vs ${name}, pp`,
     notable: p => nset.has(p), labelAll: state.labelAll.counters, height: state.labelAll.counters ? 640 : 420,
     tip: p => `${badge(p._t)} <b>${esc(p.item)}</b> · ${shop(p.tier)} ${esc(p.slot || "")}<br>${general ? "Effect" : `Effect vs ${esc(name)}`} ${pp(gy(p))} · bought ~${num(p.median_buy_min, 1)} min` +
-      (general ? `<br>${num(p.n)} purchases` : `<br>Extra vs other enemies ${pp(p.delta_shrunk)} · kill odds ${ratio(p.kor)} · protection ${ratio(p.dor)}` +
+      (general ? `<br>${num(p.n)} purchases` : `<br>Extra vs other enemies ${pp(p.delta_shrunk)} · kill share ${ratio(p.kor)} · protection ${ratio(p.dor)}` +
+        (p.ttd != null || p.ttk != null ? `<br>Time to die to ${esc(name)} ${sgn(p.ttd)} · to kill ${esc(name)} ${sgn(p.ttk)}` : "") +
         (p.e_dmg_pct != null ? `<br>${esc(name)}'s damage after purchase ${sgn(p.e_dmg_pct)} · healing ${sgn(p.e_heal_pct)}` : "") +
         `<br>${num(p.n)} purchases vs ${esc(name)}`) });
   bindLabelToggle(el, "counters", plot); plot();
@@ -658,8 +679,12 @@ function renderCounters(el) {
     TIER_COL(`extra effect vs ${name}`), { key: "item", label: "Item", l: 1 }, { key: "slot", label: "Slot type", l: 1 },
     { key: "tier", label: "Shop", fmt: shop }, { key: "n", label: "Buys vs hero", fmt: v => num(v) },
     { key: "delta_shrunk", label: "Extra effect", fmt: pp, bar: 1, tip: "Effect when this hero is an enemy minus effect otherwise (shrunk)" },
-    { key: "effect_with", label: "Effect vs hero", fmt: pp }, { key: "kor", label: "Kill odds", fmt: ratio },
+    { key: "effect_with", label: "Effect vs hero", fmt: pp }, { key: "kor", label: "Kill share", fmt: ratio },
     { key: "dor", label: "Protection", fmt: ratio },
+    { key: "ttd", label: "Time to die", fmt: v => sgnc(v, 1, 1),
+      tip: `How much longer holders take to die when ${name} gets the kill (first damage to death), beyond the item's effect against other killers and ${name}'s effect on everyone (shrunk)` },
+    { key: "ttk", label: "Time to kill", fmt: v => sgnc(v, 1, -1),
+      tip: `How much faster holders kill ${name} (negative = faster), beyond the item's effect on other victims and on ${name} in general (shrunk)` },
     { key: "e_dmg_pct", label: `${name} dmg Δ`, fmt: v => sgnc(v, 1, -1),
       tip: `Change in ${name}'s per-minute hero damage from the stats interval before to the one after the purchase, vs purchases of other items of that tier at the same time (negative = the item suppresses ${name})` },
     { key: "e_heal_pct", label: `${name} heal Δ`, fmt: v => sgnc(v, 1, -1), tip: `Same for ${name}'s healing output` },
@@ -673,9 +698,10 @@ function renderCounters(el) {
 
 // ---------- counterbuy planner: the best counter items for your hero against a specific enemy comp
 const CB = META.counterbuy || {};
-const CB_W = [["delta", "Extra win effect when the hero is an enemy"], ["kill_odds", "Kill odds against the hero"],
+const CB_W = [["delta", "Extra win effect when the hero is an enemy"], ["kill_odds", "Kill share against the hero"],
   ["protection", "Protection from the hero"], ["enemy_dmg", "Hero's damage drops after the purchase"],
-  ["enemy_heal", "Hero's healing drops after the purchase"], ["dmg_taken", "Your damage taken from the hero drops"]];
+  ["enemy_heal", "Hero's healing drops after the purchase"], ["dmg_taken", "Your damage taken from the hero drops"],
+  ["ttk_survive", "Holders take longer to die to the hero"], ["ttk_kill", "Holders kill the hero faster"]];
 const CB_P = [["threat_per_sd", "Extra weight per SD an enemy counters your hero", 0.1],
   ["damage_mix_weight", "Damage-type match of bullet / spirit defense items", 0.1],
   ["timing_tau_min", "Minutes late before a counter loses half its value", 1],
@@ -696,7 +722,8 @@ function cbPairs() {
   const rows = inScope("item_counters");
   const neg = v => v == null || !isFinite(v) ? null : -v;
   const get = { delta: r => r.delta_shrunk, kill_odds: r => r.off_lor, protection: r => neg(r.def_lor),
-    enemy_dmg: r => neg(r.e_dmg_pct), enemy_heal: r => neg(r.e_heal_pct), dmg_taken: r => neg(r.taken_delta_pct) };
+    enemy_dmg: r => neg(r.e_dmg_pct), enemy_heal: r => neg(r.e_heal_pct), dmg_taken: r => neg(r.taken_delta_pct),
+    ttk_survive: r => r.dttk, ttk_kill: r => neg(r.ottk) };
   const sd = {};          // spread of each signal over all item x hero pairs (not centred: 0 stays "no effect")
   for (const k in get) {
     const v = rows.map(get[k]).filter(x => x != null && isFinite(x));
@@ -768,10 +795,14 @@ function cbScore(items, ew, fitOf, need) {
       refresh: (CB.refresh_only || []).includes(String(it.item_id)), score: (comp * stack * mm + fw * fit) / costF };
   });
 }
+function cbInit() {                       // the planner's state (your hero, enemy team, weights), shared with Builds
+  if (state.cbInit) return;
+  let s = {}; try { s = JSON.parse(localStorage.getItem(CB_LS)) || {}; } catch { /* none */ }
+  state.cbMe = s.me ?? null; state.cbEnemies = s.enemies || [null, null, null, null, null, null];
+  state.cbP = s.p || {}; state.cbSlots = s.slots || CB.slots || 2; state.cbInit = true;
+}
 function renderCounterbuy(el) {
-  if (!state.cbInit) { let s = {}; try { s = JSON.parse(localStorage.getItem(CB_LS)) || {}; } catch { /* none */ }
-    state.cbMe = s.me ?? null; state.cbEnemies = s.enemies || [null, null, null, null, null, null];
-    state.cbP = s.p || {}; state.cbSlots = s.slots || CB.slots || 2; state.cbInit = true; }
+  cbInit();
   const heroes = heroList(), hname = id => heroes.find(h => String(h.v) === String(id))?.label ?? "?";
   const me = state.cbMe, enemies = [...new Set(state.cbEnemies.filter(x => x != null && x !== ""))].map(Number);
   el.innerHTML = `<div class="toolbar"><span class="grp"><span class="lbl">Your hero</span><span id="cbme"></span></span>
@@ -885,10 +916,241 @@ function cbField(k, lab, step) {
   return `<label class="pf ${k in state.cbP ? "chg" : ""}" title="Default ${def}"><span>${esc(lab)}</span><input type="number" data-cb="${k}" step="${step}" min="0" value="${v}"></label>`;
 }
 
+// ---------- crowd control: per hero what CC takes from it, what enemies buy against it and how it answers
+const CC_FX = [["slow", r => r.slow_pct != null ? `${num(r.slow_pct)}% slow ${num(r.slow_s, 1)}s${r.slow_after ? ` (${num(r.slow_s - r.slow_after, 1)}s once free)` : ""}` : null],
+  ["immobilize_s", r => `immobilize ${num(r.immobilize_s, 1)}s`], ["pull", () => "pulls to the centre"],
+  ["movement_silence_s", r => `no movement abilities ${num(r.movement_silence_s, 1)}s`], ["disarm_s", r => `disarm ${num(r.disarm_s, 2)}s`],
+  ["silence_s", r => `silence ${num(r.silence_s, 1)}s`], ["curse_s", r => `curse ${num(r.curse_s, 2)}s`],
+  ["stun_s", r => `stun ${num(r.stun_s, 2)}s${r.stun_delay ? ` after ${num(r.stun_delay, 1)}s` : ""}${r.stun_at_stacks ? ` at ${num(r.stun_at_stacks)} stacks` : ""}`],
+  ["freeze_s", r => `freeze ${num(r.freeze_s, 1)}s`], ["grounded", () => "grounds flyers"],
+  ["stamina_block_s", r => `no stamina ${num(r.stamina_block_s, 1)}s`], ["stamina_regen_block_s", r => `no stamina regen ${num(r.stamina_regen_block_s, 1)}s`],
+  ["buff_purge", () => "purges buffs"]];
+const ccFx = r => CC_FX.map(([k, f]) => (r[k] != null || r[k + "_pct"] != null || r[k + "_s"] != null) ? f(r) : null).filter(Boolean).join(" · ");
+function ccCard(title, head, text, items) {
+  const none = !head;
+  return `<div class="metacard"><div class="sub">${esc(title)}</div><div class="cchead${none ? " none" : ""}">${none ? "None" : head}</div>
+    <p>${text}</p><div class="sub">${items.map(r => `<span title="${esc(ccFx(r))}">${esc(r.name)}</span>`).join(" · ")}</div></div>`;
+}
+// a measured CC effect (fraction change, SE on the log scale): coloured for the side `good` (+1: more is
+// good), ±95% interval, greyed when the interval includes no change
+const ccEff = (key, label, good, tip) => ({ key, label, tip, bar: 1,
+  fmt: (v, r) => v == null ? "–" : `${sgnc(v, 1, good)}${r[key + "_se"] != null ? ` <span class="sub">±${(1.96 * r[key + "_se"] * 100).toFixed(1)}</span>` : ""}`,
+  dim: r => r[key] == null || (r[key + "_se"] != null && Math.abs(Math.log1p(r[key])) < 1.96 * r[key + "_se"]) });
+function renderCC(el) {
+  const sel = state.ccHero ?? firstHero(), h = Number(sel);
+  const hn = heroList().find(x => String(x.v) === String(sel))?.label ?? "?";
+  el.innerHTML = `<div class="toolbar"><span class="lbl">Hero</span><span id="cch"></span></div>
+    <div class="card"><h2>What CC takes from ${esc(hn)}</h2><p class="why">What each kind of crowd control stops for ${esc(hn)}, from its kit at mid game (the Item value tab's kit model). Hover an item for its effect.</p><div id="ccprof" class="ccfacts"></div></div>
+    <div class="card"><h2>What enemy CC does to ${esc(hn)}</h2><p class="why">Change in ${esc(hn)}'s deaths, hero damage dealt and time to kill (first damage to death) in the 3–5 minutes after a stats tick (9 to 30 min) when at least one enemy holds the item, against the same game state, enemy heroes and ${esc(hn)}'s own kills and deaths so far with those souls spent on something else. "Holds" rows: the effect left while ${esc(hn)} holds a counter that answers the item. Grey = within noise. Pooled over all in-scope matches.</p><div id="ccfx"></div>
+      <p class="note">Small numbers are expected: an item a player holds is not used on every target in every fight, and a team that buys CC gives up the souls' other uses. Win rate cannot show this at all (the counter-buy balance), so this is the closest measure of what the CC does to ${esc(hn)}.</p></div>
+    <div class="card"><h2>What CC items do for ${esc(hn)}</h2><p class="why">${esc(hn)} holding the item vs the same hero at the same game state with those souls spent elsewhere: its takedowns (kills + assists), damage dealt and deaths in the 3–5 minutes after a stats tick. Combos show here (a stun or pull the kit can follow up on); so does the risk of items that pull it into fights. Read it as the item <i>and the build that buys it</i>: a utility item usually comes with a support build, so lower damage and fewer deaths can be the build rather than the item. Grey = within noise.</p><div id="ccown"></div></div>
+    <div class="card"><h2>What enemies buy against ${esc(hn)}</h2><p class="why">How much more often a player has bought each item by the landmark minute when ${esc(hn)} is on the enemy team, after the player's own hero and bracket (logistic model). This is what players treat as a counter, and what ${esc(hn)} has to answer; it is not proof that it works. Pooled over all in-scope matches.</p><div id="ccp"></div></div>
+    <div class="grid2"><div class="card"><h2>How ${esc(hn)} answers CC</h2><p class="why">For each enemy holding a CC item at a landmark minute, how much the chance that ${esc(hn)} buys a counter within the next 5 minutes rises (×1 = no response), against the all-hero response. Same enemy heroes compared, so it is the response to the item, not to the heroes who buy it. Pooled over all in-scope matches.</p><div id="ccr"></div></div>
+    <div class="card"><h2>When ${esc(hn)} holds counters</h2><p class="why">Share of ${esc(hn)} players holding each counter at each minute (matches still running).</p><div id="cchold"></div></div></div>
+    <div class="card"><h2>CC items in fights (all heroes)</h2><p class="why">For a player facing at least one enemy holder, as above, averaged over heroes by how often each faces it; coloured for the buyer's team (green = good for whoever holds the item). Second holder: the extra when two or more enemies hold it. Lane opponent: the extra at 9 min when the holder is in the player's lane. Holder / teammates: the holder's own deaths and damage (self-risk, payoff) and its teammates' deaths (peel).</p><div id="ccitfx"></div></div>
+    <div class="card"><h2>Counters against CC (all heroes)</h2><p class="why">How a counter changes a CC item's effect on the player holding it (coloured for that player: green = the counter helps), the effect left, and what a second enemy holder adds against it (one Dispel answers one Slowing Hex at a time). Only the pairs where the counter answers the item (cc_rules.yaml).</p><div id="cccnt"></div></div>`;
+  combo(el.querySelector("#cch"), heroList(), sel, v => { state.ccHero = v; renderCC(el); }, { label: "Hero" });
+  const cci = rows("cc_items"), has = (r, s) => (r.stops || "").split(", ").includes(s);
+  const p = rows("hero_cc_profile").find(r => r.hero_id === h);
+  el.querySelector("#ccprof").innerHTML = !p ? `<p class="sub">No kit data for this hero.</p>` : [
+    ccCard("Disarm", `${pct(p.primary_fire_share)} of its damage`,
+      "Its gun, and abilities that change its gun, stop. Other abilities and melee still work.",
+      cci.filter(r => r.disarm_s != null || r.curse_s != null)),
+    ccCard("Silence", `${pct(p.cast_ability_share)} of its damage`,
+      "Its cast abilities stop. Passives and active items still work (curse stops items too).",
+      cci.filter(r => r.silence_s != null || r.curse_s != null)),
+    ccCard("Movement lock", p.movement_abilities ? esc(p.movement_abilities) : null,
+      p.movement_abilities ? `${num(p.movement_casts_per_min, 1)} escape casts a minute${p.movement_value_hp ? `, about ${num(p.movement_value_hp)} HP of survival a fight` : ""}, unusable while locked. Movement items are locked too.`
+        : "No movement abilities: only movement items (and stamina, for some) are locked.",
+      cci.filter(r => has(r, "movement_abilities"))),
+    ccCard("Grounding", p.flying_abilities ? esc(p.flying_abilities) : null,
+      p.flying_abilities ? "Being pulled to the ground ends the flight." : "Nothing to ground.",
+      cci.filter(r => r.grounded)),
+    ccCard("Interrupt", p.channel_abilities ? esc(p.channel_abilities) : null,
+      p.channel_abilities ? `Stuns and curse break the channel${p.ult_channel ? ", including its ultimate" : ""}. Silence, sleep and immobilize do not.` : "No channelled abilities to break.",
+      cci.filter(r => r.interrupts)),
+    ccCard("Cleansable kit debuffs", p.dispellable_debuffs ? esc(p.dispellable_debuffs) : null,
+      `Debuffs from ${esc(hn)}'s kit that an enemy's Dispel Magic clears. Divine Barrier also clears ultimate debuffs and curse, and can be cast on an ally.`,
+      [{ name: "Dispel Magic" }, { name: "Divine Barrier" }]),
+  ].join("");
+  const fx = rows("cc_channel_hero").filter(r => r.hero_id === h).map(r => ({ ...r, holds: r.counter ?? "–" }));
+  table(el.querySelector("#ccfx"), fx, [{ key: "cc_item", label: "Enemy holds", l: 1 },
+    { key: "holds", label: `${hn} holds`, l: 1, tip: "A counter that answers the item, held by this hero; – = none of them" },
+    ccEff("deaths", "Deaths", -1, "Change in this hero's deaths per minute"),
+    ccEff("damage", "Damage dealt", 1, "Change in this hero's damage to enemy heroes per minute"),
+    ccEff("ttk", "Time to kill", 1, "Change in the time from first damage to death when it dies (shorter = burst down faster)"),
+    ccEff("deaths_cut", "Counter's cut", -1, "How the counter changes the deaths effect (holds rows only)"),
+    { key: "deaths_n", label: "Rows", fmt: v => num(v), tip: "Player-landmark rows facing the item (with the counter, for holds rows)" }],
+    { sort: "deaths", height: "min(60vh, 520px)" });
+  table(el.querySelector("#ccown"), rows("cc_channel_holder").filter(r => r.hero_id === h), [{ key: "cc_item", label: "Item", l: 1 },
+    ccEff("takedowns", "Takedowns", 1, "Change in this hero's kills + assists per minute while holding it"),
+    ccEff("damage", "Damage dealt", 1), ccEff("deaths", "Deaths", -1, "Change in this hero's own deaths while holding it (risk)"),
+    { key: "takedowns_n", label: "Rows", fmt: v => num(v) }], { sort: "takedowns", height: "min(60vh, 440px)" });
+  table(el.querySelector("#ccitfx"), rows("cc_channel_items"), [{ key: "cc_item", label: "Item", l: 1 },
+    ccEff("deaths_a", "Target deaths", 1), ccEff("deaths_b", "2nd holder", 1, "Extra change in target deaths when two or more enemies hold it"),
+    ccEff("deaths_lane", "Lane opponent", 1, "Extra change in target deaths at 9 min when the holder is in the target's lane"),
+    ccEff("damage_a", "Target damage", -1), ccEff("ttk_a", "Target time to kill", -1),
+    ccEff("takedowns_own", "Holder takedowns", 1, "The holder's own kills + assists vs the same player without it (payoff)"),
+    ccEff("deaths_own", "Holder deaths", -1, "The holder's own deaths vs the same player without it (self-risk)"),
+    ccEff("deaths_ally", "Teammate deaths", -1, "Its teammates' deaths (peel)"),
+    { key: "a_n", label: "Rows", fmt: v => num(v) }], { sort: "deaths_a", height: "min(60vh, 560px)" });
+  table(el.querySelector("#cccnt"), rows("cc_channel_counters"), [{ key: "cc_item", label: "Item", l: 1 }, { key: "counter", label: "Counter", l: 1 },
+    ccEff("deaths_cut", "Deaths effect change", -1, "Change in the item's effect on the deaths of a player who holds the counter"),
+    { key: "deaths_with", label: "Deaths left", fmt: v => sgnc(v, 1, -1), tip: "The item's effect on deaths of a player who holds the counter" },
+    { key: "deaths_second_with", label: "2nd holder vs it", fmt: v => sgnc(v, 1, -1), tip: "What a second enemy holder adds to deaths of a player who holds the counter" },
+    ccEff("damage_cut", "Damage effect change", 1), { key: "n", label: "Rows", fmt: v => num(v) }],
+    { sort: "n", height: "min(60vh, 520px)" });
+  const prov = withTiers(rows("cc_provocation").filter(r => r.enemy_hero === h), r => r.coef);
+  table(el.querySelector("#ccp"), prov, [TIER_COL("pull on enemy purchases"),
+    { key: "item", label: "Item", l: 1 }, { key: "landmark_min", label: "By", fmt: v => num(v) + "m" },
+    { key: "base_rate", label: "Bought (all)", fmt: pct }, { key: "buy_rate_facing", label: `Bought vs ${hn}`, fmt: pct },
+    { key: "odds_ratio", label: "Odds ×", fmt: ratio, bar: 1, tip: "Odds of buying with this hero as an enemy, holding the buyer's hero and bracket fixed" },
+    { key: "extra_buyers", label: "Extra buyers", fmt: v => (v > 0 ? "+" : "") + num(v, 2), tip: "Expected extra players per enemy team who buy it because this hero is there" },
+    { key: "n_facing", label: "Players", fmt: v => num(v) }], { sort: "odds_ratio", height: "min(60vh, 520px)" });
+  const resp = rows("cc_counter_response").filter(r => r.hero_id === h).map(r => ({ ...r, all: Math.exp(r.coef_all_heroes) }));
+  table(el.querySelector("#ccr"), resp, [{ key: "counter", label: "Counter", l: 1 }, { key: "cc_item", label: "Enemy holds", l: 1 },
+    { key: "odds_ratio_per_holder", label: "Response ×", fmt: ratio, bar: 1 }, { key: "all", label: "All heroes ×", fmt: ratio },
+    { key: "base_hazard", label: "Base / 5 min", fmt: pct }, { key: "exposed", label: "Rows", fmt: v => num(v) }],
+    { sort: "odds_ratio_per_holder", height: "min(60vh, 520px)" });
+  const hold = rows("hero_counter_holdings").filter(r => r.hero_id === h), mins = [...new Set(hold.map(r => r.minute))].sort((a, b) => a - b);
+  const byItem = new Map();
+  for (const r of hold) { const o = byItem.get(r.item) || { item: r.item }; o["m" + r.minute] = r.share; byItem.set(r.item, o); }
+  table(el.querySelector("#cchold"), [...byItem.values()], [{ key: "item", label: "Counter", l: 1 },
+    ...mins.map(m => ({ key: "m" + m, label: m + " min", fmt: pct }))], { sort: "m" + (mins[mins.length - 1] ?? 30) });
+}
+
+// ---------- builds: archetypes per hero from winning players, swap suggestions, counter slots vs an enemy comp
+function renderBuilds(el) {
+  cbInit();
+  if (!rows("hero_builds").length) {
+    el.innerHTML = `<div class="card"><div class="empty">No build data yet: run <code>python -m dla.analyze --only builds</code>.</div></div>`; return;
+  }
+  const heroes = heroList(), sel = state.bdHero ?? firstHero(), h = Number(sel);
+  const hn = heroes.find(x => String(x.v) === String(sel))?.label ?? "?";
+  const enemies = [...new Set(state.cbEnemies.filter(x => x != null && x !== ""))].map(Number);
+  el.innerHTML = `<div class="toolbar"><span class="lbl">Hero</span><span id="bdh"></span><span class="grow"></span>
+      <span class="lbl">Counter slots</span><div class="seg" id="bdslots" role="group" aria-label="Counter slots">
+      ${[0, 1, 2].map(n => `<button data-n="${n}" aria-pressed="${n === (state.bdSlots ?? 1)}">${n}</button>`).join("")}</div></div>
+    <div class="card"><h2>Enemy team (optional)</h2><p class="why">Pick the enemies to splice counter items into each build at the minute they are usually bought, replacing the build's weakest item of the same tier. Shared with the Counterbuy planner.</p>
+      <div class="enemies" id="bdenemies">${state.cbEnemies.map((_, i) => `<span data-i="${i}"></span>`).join("")}</div></div>
+    <div class="card"><h2>${esc(hn)} builds</h2><p class="why">Archetypes found among winning players of the focus bracket (items bought in the first 30 minutes, by overlap); every player is assigned to the nearest one. Effect: the state-adjusted value of the build's purchases against the hero's average. Items listed are held by at least 40% of the archetype's players, in buying order (median minute and souls at purchase). Swaps: items of the same shop tier and slot type that score better on this hero (its measured effect, the profile-predicted fit and item value), never against the measured effect; components of a later item are kept.</p>
+      <div class="archs" id="bdarch"></div></div>`;
+  combo(el.querySelector("#bdh"), heroes, sel, v => { state.bdHero = v; renderBuilds(el); }, { label: "Hero" });
+  el.querySelectorAll("#bdenemies [data-i]").forEach(x => { const i = +x.dataset.i;
+    combo(x, [{ v: "", label: "(empty)", sep: true }, ...heroes.filter(y => String(y.v) !== String(sel))], state.cbEnemies[i] ?? "",
+      v => { state.cbEnemies[i] = v === "" ? null : Number(v); cbSave(); renderBuilds(el); }, { label: `Enemy ${i + 1}`, width: "170px" }); });
+  el.querySelector("#bdslots").onclick = e => { const b = e.target.closest("button"); if (!b) return; state.bdSlots = +b.dataset.n; renderBuilds(el); };
+  const arch = rows("hero_builds").filter(r => r.hero_id === h).sort((a, b) => b.share - a.share);
+  const its = rows("hero_build_items").filter(r => r.hero_id === h);
+  const sws = rows("hero_build_swaps").filter(r => r.hero_id === h);
+  const ie = new Map(rows("item_effects").filter(r => r.scope === "All").map(r => [r.item_id, r]));
+  // counter value of each item against the picked enemies (positive part of the planner's pair strengths)
+  let ctr = [];
+  const nSlots = enemies.length ? (state.bdSlots ?? 1) : 0;
+  if (nSlots) {
+    const P = cbPairs().pairs, tot = new Map();
+    for (const [k, p] of P) { const [it, e] = k.split("|").map(Number); if (enemies.includes(e) && p.c > 0) tot.set(it, (tot.get(it) || 0) + p.c); }
+    ctr = [...tot.entries()].sort((a, b) => b[1] - a[1]);
+  }
+  el.querySelector("#bdarch").innerHTML = arch.map(a => {
+    const list = its.filter(r => r.archetype === a.archetype).sort((x, y) => x.order - y.order);
+    const core = new Set(list.map(r => r.item_id));
+    // counter slots: the best counters not already in the build, each replacing the build's lowest-scored item of its tier
+    const picks = [], replaced = new Set();
+    for (const [it, c] of ctr) {
+      if (picks.length >= nSlots) break;
+      if (core.has(it)) continue;
+      const tier = ie.get(it)?.tier, swapOut = list.filter(r => r.tier === tier && !r.component_of_core && !replaced.has(r.item_id))
+        .sort((x, y) => (x.score ?? 0) - (y.score ?? 0))[0];
+      picks.push({ it, c, at: ie.get(it)?.median_buy_min, out: swapOut }); if (swapOut) replaced.add(swapOut.item_id);
+    }
+    const li = list.map(r => {
+      const sw = sws.filter(x => x.archetype === a.archetype && x.item_id === r.item_id).slice(0, 2);
+      const pk = picks.find(p => p.out && p.out.item_id === r.item_id);
+      return `<li${pk ? ' style="text-decoration:line-through;text-decoration-color:var(--muted)"' : ""}><b>${esc(r.item)}</b> <span class="sub">${shop(r.tier)} · ${num(r.median_min, 0)} min · ${num(r.median_souls)} souls · ${pct(r.prevalence)} have it${r.component_of_core ? " · builds into a later item" : ""}</span>
+        ${sw.map(x => `<span class="swp">→ <b>${esc(x.alt_item)}</b> <span class="sub">score +${num(x.delta, 2)}: effect ${pp(x.d_hero_effect)}, fit ${pp(x.d_fit)}, ROI ${x.d_roi == null ? "–" : (x.d_roi > 0 ? "+" : "") + num(x.d_roi, 2)}</span></span>`).join("")}
+        ${pk ? `<span class="swp ctr">↳ counter slot: <b>${esc(ie.get(pk.it)?.name ?? pk.it)}</b> <span class="sub">(~${num(pk.at, 0)} min, counter strength ${ppc(pk.c, 2)} pp)</span></span>` : ""}</li>`;
+    }).join("");
+    const extra = picks.filter(p => !p.out).map(p => `<li class="ctr">+ counter slot: <b>${esc(ie.get(p.it)?.name ?? p.it)}</b> <span class="sub">(~${num(p.at, 0)} min, counter strength ${ppc(p.c, 2)} pp)</span></li>`).join("");
+    let ids = []; try { ids = a.build_ids ? JSON.parse(a.build_ids) : []; } catch { /* none */ }
+    return `<div class="metacard"><div><b>${esc(a.name)}</b></div>
+      <div class="sub">${pct(a.share)} of ${esc(hn)} players · effect ${a.effect == null ? "–" : `${pp(a.effect)} ±${(1.96 * (a.effect_se || 0) * 100).toFixed(1)}`} · win rate ${pct(a.raw_win_rate)}</div>
+      ${ids.length ? `<div class="sub">In-game builds used: ${ids.map(([i, f, nm]) => `${nm ? `<b>${esc(nm)}</b> ` : ""}#${i} (${pct(f)})`).join(", ")}</div>` : ""}
+      <ol class="bld">${li}${extra}</ol></div>`;
+  }).join("") || `<div class="empty">Too few players of ${esc(hn)} for archetypes.</div>`;
+}
+
+// ---------- ability builds: skill order decisions, T3 timing and common max orders per hero
+const AB_DEC = { unlock_1: ["First unlock", 0], t1_1: ["First T1", 1], t3_1: ["First T3 (maxed first)", 2], t3_2: ["Second T3", 3] };
+function renderAbilities(el) {
+  const sel = state.abHero ?? firstHero(), h = Number(sel);
+  const hn = heroList().find(x => String(x.v) === String(sel))?.label ?? "?";
+  const ch = inScope("hero_ability_choices").filter(r => r.hero_id === h);
+  if (!rows("hero_ability_choices").length) {
+    el.innerHTML = `<div class="card"><div class="empty">No ability data yet: run <code>python -m dla.analyze --only abilities</code>.</div></div>`; return;
+  }
+  el.innerHTML = `<div class="toolbar"><span class="lbl">Hero</span><span id="abh"></span></div>
+    <div class="card"><h2>Skill order for ${esc(hn)}</h2><p class="why">At each decision (first ability unlocked, first T1, which ability is maxed first and second), what players take and what it is worth: the win chance of players who took it, against what the game state at that second predicts, minus the same for ${esc(hn)}'s players who took something else at the same time.</p><div id="abch"></div></div>
+    <div class="grid2"><div class="card"><h2>T3 on time</h2><p class="why">Players with the ability at T3 by the stats tick after its usual T3 minute vs those without, among matches still running, against what the game state at that tick predicts.</p><div id="abtm"></div></div>
+    <div class="card"><h2>Max orders</h2><p class="why">The order the three regular abilities reach T3, how often, and the raw win rate (not state-adjusted: finishing all three T3s goes with longer and won games).</p><div id="abpa"></div></div></div>`;
+  combo(el.querySelector("#abh"), heroList(), sel, v => { state.abHero = v; renderAbilities(el); }, { label: "Hero" });
+  const effCol = { key: "effect", label: "Effect", bar: 1, fmt: (v, r) => v == null ? "–" : `${pp(v)} <span class="sub">±${(1.96 * r.effect_se * 100).toFixed(1)}</span>`,
+    dim: r => r.effect == null || Math.abs(r.effect) < 1.96 * r.effect_se };
+  table(el.querySelector("#abch"), ch.map(r => ({ ...r, dec: AB_DEC[r.decision]?.[0] ?? r.decision, dord: AB_DEC[r.decision]?.[1] ?? 9 })), [
+    { key: "dec", label: "Decision", l: 1 }, { key: "ability", label: "Ability", l: 1 }, { key: "share", label: "Taken by", fmt: pct },
+    effCol, { key: "median_min", label: "Usually at", fmt: v => num(v, 1) + " min" }, { key: "n", label: "Players", fmt: v => num(v) }],
+    { sort: "dord", desc: false });
+  const tm = inScope("hero_ability_timing").filter(r => r.hero_id === h);
+  table(el.querySelector("#abtm"), tm.map(r => ({ ...r, ab: (r.ability ?? "?") + (r.slot === 4 ? " (ult)" : "") })), [
+    { key: "ab", label: "Ability", l: 1 }, { key: "landmark_s", label: "By", fmt: v => num(v / 60) + " min" },
+    { key: "on_time_rate", label: "Have it", fmt: pct },
+    { key: "on_time_effect", label: "On-time value", bar: 1, fmt: (v, r) => v == null ? "–" : `${pp(v)} <span class="sub">±${(1.96 * r.on_time_se * 100).toFixed(1)}</span>`,
+      dim: r => r.on_time_effect == null || Math.abs(r.on_time_effect) < 1.96 * r.on_time_se }], { sort: "landmark_s", desc: false });
+  const nameOf = new Map(rows("hero_ability_timing").filter(r => r.hero_id === h && r.scope === "All").map(r => [String(r.slot), r.ability]));
+  const pa = rows("hero_ability_paths").filter(r => r.hero_id === h && r.t3_count === 3)
+    .map(r => ({ ...r, label: String(r.path).split(" > ").map(x => nameOf.get(x) ?? x).join(" → ") }));
+  table(el.querySelector("#abpa"), pa, [{ key: "label", label: "Max order", l: 1 }, { key: "share", label: "Share", fmt: pct },
+    { key: "raw_win_rate", label: "Win rate", fmt: pct }, { key: "n", label: "Players", fmt: v => num(v) }], { sort: "n" });
+}
+
+// ---------- patch changes: the previous window's results next to this one, with the changelog lines in between
+const DIRB = { 1: '<span class="pos">Buff</span>', "-1": '<span class="negv">Nerf</span>', 0: '<span class="sub">–</span>' };
+function chgCell(r) {
+  if (!r.changes) return '<span class="sub">no changes</span>';
+  let list; try { list = JSON.parse(r.changes); } catch { return "–"; }
+  const li = list.map(c => `<li class="${c.general ? "dg" : "d" + c.dir}">${c.dir > 0 ? "▲ " : c.dir < 0 ? "▼ " : ""}${c.ability ? `<b>${esc(c.ability)}</b>: ` : ""}${esc(c.text)}${c.general ? " (general note)" : ""}</li>`).join("");
+  return `<details class="chg"><summary>${list.length} line${list.length === 1 ? "" : "s"}</summary><ul class="chl">${li}</ul></details>`;
+}
+const asExp = v => v == null ? '<span class="sub">–</span>' : v ? '<span class="pos">yes</span>' : '<span class="negv">no</span>';
+function renderPatch(el) {
+  const P = META.patch;
+  if (!P) { el.innerHTML = `<div class="card"><div class="empty">No earlier window is archived. Before switching to a new patch window, run <code>python -m dla.archive save --with-clean</code>.</div></div>`; return; }
+  el.innerHTML = `<div class="card"><h2>From the ${esc(P.prev_date)} window to the ${esc(P.cur_date)} window</h2>
+      <p class="why">Each hero's and item's results in the previous patch window next to this one, with the changelog lines in between (${P.changelogs.map(esc).join(", ") || "none"}). Changelog direction is read from each line ("cooldown reduced" = buff, "damage reduced" = nerf; fixes and reworks count as neither), so read the lines. "As expected": the change moved the way the changelog suggests (a change within one standard error counts as no move).</p>
+      <p class="note">Both windows are analysed with the settings of their time unless the older one was re-run (<code>python -m dla.archive reanalyze ${esc(P.prev_date)}</code>); the ${esc(P.prev_date)} window counted matches with no known rank, so its levels differ.</p></div>
+    <div class="card"><h2>Heroes</h2><div id="pth"></div></div>
+    <div class="card"><h2>Items</h2><div id="pti"></div></div>`;
+  const hs = rows("patch_heroes").filter(r => r.n_changes > 0 || Math.abs(r.strength_delta ?? r.wr_delta ?? 0) > 0);
+  table(el.querySelector("#pth"), hs, [{ key: "hero", label: "Hero", l: 1 }, { key: "expected", label: "Changelog", fmt: v => DIRB[v ?? 0] },
+    { key: "strength_delta", label: "Strength Δ", bar: 1, fmt: (v, r) => v == null ? "–" : `${(v > 0 ? "+" : "") + v.toFixed(3)} <span class="sub">±${(1.96 * r.strength_delta_se).toFixed(3)}</span>`,
+      tip: "Change in the draft-model strength (log-odds)" },
+    { key: "adj_wr_delta", label: "Adj. win rate", fmt: (v, r) => r.adj_win_rate == null ? "–" : `${pct(r.adj_win_rate_prev)} → ${pct(r.adj_win_rate)}` },
+    { key: "wr_delta", label: "Win rate Δ", fmt: pp }, { key: "pick_delta", label: "Pick rate Δ", fmt: pp },
+    { key: "as_expected", label: "As expected", fmt: asExp }, { key: "n_changes", label: "Changelog lines", l: 1, fmt: (v, r) => chgCell(r) }],
+    { sort: "n_changes", height: "min(70vh, 640px)" });
+  const is = rows("patch_items").filter(r => r.n_changes > 0);
+  table(el.querySelector("#pti"), is, [{ key: "name", label: "Item", l: 1 }, { key: "tier", label: "Shop", fmt: shop },
+    { key: "expected", label: "Changelog", fmt: v => DIRB[v ?? 0] },
+    { key: "effect_delta", label: "Effect Δ", bar: 1, fmt: (v, r) => v == null ? "–" : `${pp(v)} <span class="sub">±${(1.96 * r.effect_delta_se * 100).toFixed(1)}</span>` },
+    { key: "effect", label: "Effect now", fmt: pp }, { key: "as_expected", label: "As expected", fmt: asExp },
+    { key: "n_changes", label: "Changelog lines", l: 1, fmt: (v, r) => chgCell(r) }], { sort: "n_changes", height: "min(70vh, 640px)" });
+}
+
 // ---------- item impact: own output change after buying, and win effect by game state at purchase
 const IMPACT = [["dmg_out", "Dmg dealt", 1], ["bullet_out", "Bullet dmg", 1], ["ability_out", "Ability dmg", 1],
                 ["dmg_taken", "Dmg taken", -1], ["mitigated", "Mitigated", 1], ["healing", "Healing", 1],
-                ["self_heal", "Self heal", 1], ["heal_prevented", "Heal prevented", 1], ["deaths", "Deaths", -1], ["kills", "Kills", 1]];
+                ["self_heal", "Self heal", 1], ["ally_heal", "Ally healing", 1], ["ally_barrier", "Ally barriers", 1],
+                ["heal_prevented", "Heal prevented", 1], ["deaths", "Deaths", -1], ["kills", "Kills", 1]];
 const IMPACT_KIND = { snowball: ["Snowball", "var(--c2)", "Clearly better when bought ahead than from behind"],
                       comeback: ["Comeback", "var(--c1)", "Clearly better when bought from behind than ahead"] };
 function renderImpact(el) {
@@ -1234,16 +1496,17 @@ function renderMethod(el) {
   <p><b>Hero strength.</b> L2 logistic regression of the match result on both drafts, skill difference, side and mode. Adj. win rate = a team with this hero instead of an average one.</p>
   <p><b>Item effect.</b> A per-tick state model gives each team's win probability from souls lead, kill lead, skill and draft. Each purchase is scored against the state at the moment it was bought; an item's effect is its buyers' surplus over that prediction, relative to every other item of the same shop tier bought at the same time. This removes "winners buy more items" bias. It does not remove choice bias entirely (players buy defensive items when they are under pressure), so treat small effects with care.</p>
   <p><b>Purchase time.</b> Median minute at which the item is bought (in this scope, or by this hero).</p>
-  <p><b>Counters.</b> Two independent checks: the item's effect with vs without the enemy hero (each against its own baseline of other items bought in the same kind of match), and Mantel–Haenszel kill-share odds within the same match, side and 5-minute window.</p>
+  <p><b>Counters.</b> Two independent checks: the item's effect with vs without the enemy hero (each against its own baseline of other items bought in the same kind of match), and a Mantel–Haenszel kill-share rate ratio within the same match, side and 5-minute window, with each kill compared against who its killer's hero and lane predict (a conditional choice model over the enemy team).</p>
   <p><b>Core items.</b> An item bought by ≥${Math.round((META.core_buy_rate ?? 0.5) * 100)}% of a hero's players is <i>core</i> on that hero. Its win delta is ~0 by construction (it is most of its own "same tier, same time" baseline), so it gets a CORE badge instead of an S–F tier and is measured by an on-time effect: at the first stats tick after its median buy time, players who own it (or anything built from it) vs players who do not, each against the win chance their game state predicts. This is the cost of being late or skipping it.</p>
   <p><b>Item impact.</b> For each purchase, per-minute output in the stats interval before vs after it (purchase interval skipped), minus the same change for the same hero buying another item of that tier at the same time. Hero damage is split into bullet and ability damage from the per-tick engagement stats. The game-state split uses the state model's win chance at purchase (&lt;40% behind, &gt;60% ahead). Per enemy hero (Item counters), the enemy's own damage and healing are measured the same way.</p>
-  <p><b>Counterbuy planner.</b> For each item and enemy hero, a counter strength combines the Item counters signals (extra win effect when that hero is an enemy, kill odds, protection, and the hero's damage / healing and your damage taken right after the purchase), each scaled to its spread over all item × hero pairs and expressed in pp of win effect. Against a comp, each enemy is weighted by how hard it counters your hero (Hero matchups); the item's score sums the weighted counter strengths (penalties damped), adds a bonus for items whose effect stacks across teammates, adds a little of the item's own effect on your hero, and divides by cost to a power that slides between value per slot and value per soul. The recommended set is picked one item at a time, discounting enemies already covered; core items count as free. Each enemy's counter value is discounted when the item typically arrives after that enemy's power spike (the match length where its win rate is highest relative to other heroes), and bullet / spirit defense items are scaled by the comp's damage mix (ability damage share from Playstyle profiles). Team stacking: Healbane (confirmed) and passive resist-shred items get a bonus; active timed debuffs only refresh and get none. The meta section scores the same way against the most-picked heroes, weighted by pick rate.</p>
+  <p><b>Counterbuy planner.</b> For each item and enemy hero, a counter strength combines the Item counters signals (extra win effect when that hero is an enemy, kill share, protection, and the hero's damage / healing and your damage taken right after the purchase), each scaled to its spread over all item × hero pairs and expressed in pp of win effect. Against a comp, each enemy is weighted by how hard it counters your hero (Hero matchups); the item's score sums the weighted counter strengths (penalties damped), adds a bonus for items whose effect stacks across teammates, adds a little of the item's own effect on your hero, and divides by cost to a power that slides between value per slot and value per soul. The recommended set is picked one item at a time, discounting enemies already covered; core items count as free. Each enemy's counter value is discounted when the item typically arrives after that enemy's power spike (the match length where its win rate is highest relative to other heroes), and bullet / spirit defense items are scaled by the comp's damage mix (ability damage share from Playstyle profiles). Team stacking: Healbane (confirmed) and passive resist-shred items get a bonus; active timed debuffs only refresh and get none. The meta section scores the same way against the most-picked heroes, weighted by pick rate.</p>
   <p><b>Item value.</b> Game data only, no matches: each card property is converted into effective HP, healing, damage, CC or utility for a reference hero in a ${META.item_value?.A?.combat_s ?? 15}-second fight, then priced from the shop's own single-stat items, so ROI 1.0 = as efficient as Extra Health / Rapid Rounds / Extra Spirit for the average hero. Each hero's abilities are read from the game data (cooldowns → casts per fight, damage with its spirit scaling, CC, healing; dla/ability_rules.yaml for the ones the data alone gets wrong), and its gun gives sustained shots, hits and headshots per fight, so procs like Headshot Booster fire as often as that hero can trigger them (cooldown plus the wait for the next trigger). Echo Shard and Refresher are valued as a second cast of the best regular ability / the ultimate. Pick a hero to use its HP, gun and kit: its stats are then priced at the average hero's rates, so Extra Spirit is worth more than 1.0× on a hero whose abilities scale hard with spirit power and less on a gun hero. It depends on the fight assumptions, which can be edited on the tab and are recomputed in the browser; the preset columns show how much they matter.</p>
   <p><b>Shrinkage.</b> Hero × item, counter and matchup estimates are pulled toward zero (empirical Bayes) in proportion to their noise; q-values control the false discovery rate.</p>
   <p class="note">Generated ${META.generated}. Rebuild: python -m dla.ingest · python -m dla.load · python -m dla.analyze · python -m dla.dashboard</p></div>`;
 }
 
-const R = { overview: renderOverview, heroes: renderHeroes, items: renderItems, counters: renderCounters, counterbuy: renderCounterbuy, impact: renderImpact,
+const R = { overview: renderOverview, heroes: renderHeroes, items: renderItems, counters: renderCounters, counterbuy: renderCounterbuy, impact: renderImpact, cc: renderCC,
+            builds: renderBuilds, abilities: renderAbilities, patch: renderPatch,
             value: renderValue, fits: renderFits, matchups: renderMatchups, profiles: renderProfiles, method: renderMethod };
 function render() {
   seg.querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", b.dataset.b === state.bracket));

@@ -86,6 +86,12 @@ def build_matches(con, s: Settings, out):
     sk = s["skill"]
     bracket_case = "CASE " + " ".join(
         f"WHEN skill_tier BETWEEN {lo} AND {hi} THEN '{name}'" for name, (lo, hi) in sk["brackets"].items()) + " END"
+    # in scope = not below exclude_below_tier, judged from the known players' mean rank once there are
+    # scope_min_known_players of them (fewer than the bracket needs); otherwise unknown_skill_in_scope
+    scope_min = max(1, int(sk.get("scope_min_known_players", 1)))
+    unknown = "true" if sk.get("unknown_skill_in_scope", False) else "false"
+    in_scope = (f"CASE WHEN skill_known >= {scope_min} THEN floor(skill_step_mean / 6) >= {int(sk['exclude_below_tier'])}"
+                f" ELSE {unknown} END")
     tmp = (out / "matches_tmp.parquet").as_posix()
     con.execute(f"""
         COPY (
@@ -109,15 +115,54 @@ def build_matches(con, s: Settings, out):
         ) TO '{tmp}' (FORMAT parquet)
     """)
     con.execute(f"""
-        COPY (SELECT *, {bracket_case} AS bracket,
-                     coalesce(skill_tier >= {int(sk['exclude_below_tier'])}, true) AS in_scope
+        COPY (SELECT *, {bracket_case} AS bracket, {in_scope} AS in_scope
               FROM '{tmp}')
         TO '{(out / 'matches.parquet').as_posix()}' (FORMAT parquet)
     """)
     (out / "matches_tmp.parquet").unlink()
     log.info("matches written: %s", con.execute(f"""
-        SELECT list(struct_pack(mode := match_mode, bracket := coalesce(bracket, 'none'), n := n) ORDER BY match_mode, bracket)
-        FROM (SELECT match_mode, bracket, count(*) n FROM '{(out / 'matches.parquet').as_posix()}' GROUP BY ALL)""").fetchone()[0])
+        SELECT list(struct_pack(mode := match_mode, bracket := coalesce(bracket, 'none'), in_scope := in_scope, n := n)
+                    ORDER BY match_mode, bracket, in_scope)
+        FROM (SELECT match_mode, bracket, in_scope, count(*) n FROM '{(out / 'matches.parquet').as_posix()}' GROUP BY ALL)""").fetchone()[0])
+
+
+# per-death arrays that are only kept in deaths.parquet (not in players)
+DEATH_POS = {"death_details_death_pos": "death", "death_details_killer_pos": "killer"}
+
+
+def build_deaths(con, out, src: str = "players"):
+    """deaths.parquet from a relation with the players' death_details arrays (`players`, or the staged raw
+    rows when the position arrays are not kept in players): who killed whom and when (killer slot -> hero
+    via a small slot map), how fast (time_to_kill_s) and where (victim / killer x, y, z and the distance
+    between them), each when the extract has it."""
+    con.execute("CREATE OR REPLACE TABLE slot_hero AS SELECT match_id, player_slot, hero_id FROM players")
+    have = {r[0] for r in con.execute(f"DESCRIBE SELECT * FROM {src}").fetchall()}
+    extra = ""
+    if "death_details_time_to_kill_s" in have:
+        extra += ", unnest(death_details_time_to_kill_s) AS time_to_kill_s"
+    pos = [c for c in DEATH_POS if c in have]
+    for c in pos:
+        extra += f", unnest({c}) AS {DEATH_POS[c]}_pos"
+    xyz = ""
+    for c in pos:
+        w = DEATH_POS[c]
+        xyz += "".join(f", d.{w}_pos['{i + 1}']::FLOAT AS {w}_{a}" for i, a in enumerate("xyz"))
+    if len(pos) == 2:
+        xyz += (", sqrt((d.death_pos['1'] - d.killer_pos['1']) ** 2 + (d.death_pos['2'] - d.killer_pos['2']) ** 2"
+                " + (d.death_pos['3'] - d.killer_pos['3']) ** 2)::FLOAT AS kill_distance")
+    keep = f"d.* EXCLUDE ({', '.join(DEATH_POS[c] + '_pos' for c in pos)})" if pos else "d.*"
+    con.execute(f"""
+        COPY (
+          WITH d AS (
+            SELECT match_id, player_slot AS victim_slot, hero_id AS victim_hero, team AS victim_team,
+                   unnest(death_details_game_time_s) AS t, unnest(death_details_killer_player_slot) AS killer_slot,
+                   unnest(death_details_death_duration_s) AS death_duration_s{extra}
+            FROM {src}
+          )
+          SELECT {keep}, k.hero_id AS killer_hero{xyz}
+          FROM d LEFT JOIN slot_hero k ON k.match_id = d.match_id AND k.player_slot = d.killer_slot
+        ) TO '{(out / 'deaths.parquet').as_posix()}' (FORMAT parquet, COMPRESSION zstd)
+    """)
 
 
 def build(s: Settings):
@@ -220,7 +265,7 @@ def build(s: Settings):
 
     # 4. players (drop the heavy nested columns; they go to purchases/abilities)
     heavy = {"items_item_id", "items_game_time_s", "items_sold_time_s", "items_flags", "items_upgrade_id",
-             "items_imbued_ability_id"}
+             "items_imbued_ability_id"} | set(DEATH_POS)
     cols = [r[0] for r in con.execute("describe p").fetchall() if r[0] not in heavy]
     con.execute(f"""
         COPY (
@@ -285,20 +330,8 @@ def build(s: Settings):
         ) TO '{(out / 'abilities.parquet').as_posix()}' (FORMAT parquet, COMPRESSION zstd)
     """)
     log.info("abilities written")
-    # 8. deaths: who killed whom and when (killer slot -> hero via a small slot map)
-    con.execute("CREATE OR REPLACE TABLE slot_hero AS SELECT match_id, player_slot, hero_id FROM players")
-    con.execute(f"""
-        COPY (
-          WITH d AS (
-            SELECT match_id, player_slot AS victim_slot, hero_id AS victim_hero, team AS victim_team,
-                   unnest(death_details_game_time_s) AS t, unnest(death_details_killer_player_slot) AS killer_slot,
-                   unnest(death_details_death_duration_s) AS death_duration_s
-            FROM players
-          )
-          SELECT d.*, k.hero_id AS killer_hero
-          FROM d LEFT JOIN slot_hero k ON k.match_id = d.match_id AND k.player_slot = d.killer_slot
-        ) TO '{(out / 'deaths.parquet').as_posix()}' (FORMAT parquet, COMPRESSION zstd)
-    """)
+    # 8. deaths (from the staged rows: the position arrays are not kept in players)
+    build_deaths(con, out, src="(SELECT p.* FROM p JOIN good USING (match_id))")
     con.close()
     shutil.rmtree(s.data_dir / "stage", ignore_errors=True)
     db.unlink(missing_ok=True)

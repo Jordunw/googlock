@@ -13,8 +13,8 @@ in per-minute rate and as % of the baseline's post-purchase rate.
 
 Metrics (from stats.* and the per-tick damage split; CC applied is not recorded in the
 data): hero damage dealt (total, bullet, ability), damage taken (total, bullet, ability),
-healing, self healing, damage mitigated, enemy healing prevented, own healing lost to
-anti-heal, kills, deaths.
+healing, self healing, healing and barriers given to teammates, damage mitigated, enemy
+healing prevented, own healing lost to anti-heal, kills, deaths.
 
 Also:
   * by game state at purchase (behind / even / ahead from the state model's P(win)):
@@ -43,11 +43,15 @@ log = logging.getLogger("dla.analysis.output")
 CUM = {"dmg_out": "stats_player_damage", "dmg_taken": "stats_player_damage_taken", "healing": "stats_player_healing",
        "self_heal": "stats_self_healing", "mitigated": "stats_damage_mitigated",
        "heal_prevented": "stats_heal_prevented", "heal_lost": "stats_heal_lost", "kills": "stats_kills",
-       "deaths": "stats_deaths"}
+       "deaths": "stats_deaths",
+       # support output: healing and barriers given to teammates (own healing counts self-healing too, so
+       # support items like Healing Nova / Rescue Beam were undervalued by it)
+       "ally_heal": "stats_teammate_healing", "ally_barrier": "stats_teammate_barriering"}
 DELTA = {"bullet_out": "dmg_bullet_out_delta", "ability_out": "dmg_ability_out_delta",
          "bullet_in": "dmg_bullet_in_delta", "ability_in": "dmg_ability_in_delta"}
 ENEMY = ["dmg_out", "healing", "self_heal", "heal_lost"]          # enemy-side metrics for counters
 BUCKETS = [(-1, 0.4, "behind"), (0.4, 0.6, "even"), (0.6, 2, "ahead")]
+DEFF_SAMPLE = "hash(match_id) % 5 = 0"   # matches the design effects are estimated on (a variance ratio)
 
 
 def build_intervals(st: Store, sample_pred: str, metrics: list[str]):
@@ -111,6 +115,49 @@ def purchase_deltas(st: Store, sample_pred: str, metrics: list[str]):
     return st.con.execute("SELECT count(*) FROM po").fetchone()[0]
 
 
+def _deff_from(df: pd.DataFrame, metrics: list[str]) -> pd.DataFrame:
+    """Per item: match-clustered / iid variance of the item's mean residual change (>= 1), from per-match sums
+    (S, RR, N, Q = sum of match sums squared, SN, NN)."""
+    out = {"item_id": df.item_id}
+    for m in metrics:
+        n = df[f"N_{m}"].astype(float)
+        mean = df[f"S_{m}"] / n
+        vcl = (df[f"Q_{m}"] - 2 * mean * df[f"SN_{m}"] + mean ** 2 * df[f"NN_{m}"]) / n ** 2
+        vid = (df[f"RR_{m}"] / n - mean ** 2) / n
+        out[m] = (vcl / vid.where(vid > 0)).fillna(1.0).clip(lower=1.0)
+    return pd.DataFrame(out)
+
+
+def _cluster_sql(rsql: str, metrics: list[str]) -> str:
+    """rsql yields item_id, match_id, r_<m>: per-match sums, then per-item totals for _deff_from."""
+    c = ", ".join(f"sum(r_{m}) s_{m}, sum(r_{m} * r_{m}) rr_{m}, count(r_{m})::DOUBLE n_{m}" for m in metrics)
+    a = ", ".join(f"sum(s_{m}) S_{m}, sum(rr_{m}) RR_{m}, sum(n_{m}) N_{m}, sum(s_{m} * s_{m}) Q_{m}, "
+                  f"sum(s_{m} * n_{m}) SN_{m}, sum(n_{m} * n_{m}) NN_{m}" for m in metrics)
+    return f"WITH r AS ({rsql}), c AS (SELECT item_id, match_id, {c} FROM r GROUP BY ALL) SELECT item_id, {a} FROM c GROUP BY ALL"
+
+
+def output_deff(st: Store, metrics: list[str]) -> pd.DataFrame:
+    """Design effect per item and metric for the own-output changes in po: purchases in one match (teammates
+    buying the same item) share the match, so their changes are not independent. Residuals against the
+    (hero, tier, interval) baseline over all in-scope purchases, estimated on a fifth of the matches (a
+    variance ratio needs less); applied to every scope."""
+    b = ", ".join(f"avg(d_{m}) b_{m}" for m in metrics)
+    r = ", ".join(f"po.d_{m} - b.b_{m} r_{m}" for m in metrics)
+    df = st.q(_cluster_sql(f"""WITH b AS (SELECT hero_id, tier, k, {b} FROM po GROUP BY ALL)
+                               SELECT po.item_id, po.match_id, {r} FROM po JOIN b USING (hero_id, tier, k)
+                               WHERE {DEFF_SAMPLE.replace('match_id', 'po.match_id')}""", metrics))
+    return _deff_from(df, metrics)
+
+
+def _inflate(df: pd.DataFrame, deff: pd.DataFrame, metrics: list[str], prefix: str = "") -> pd.DataFrame:
+    """Scale the SEs of metrics by sqrt(design effect) of their item."""
+    d = df[["item_id"]].merge(deff, on="item_id", how="left")
+    for m in metrics:
+        if f"{prefix}{m}_se" in df and m in d:
+            df[f"{prefix}{m}_se"] = df[f"{prefix}{m}_se"].to_numpy() * np.sqrt(d[m].fillna(1.0).to_numpy())
+    return df
+
+
 def _effects(g: pd.DataFrame, base_keys: list[str], out_keys: list[str], metrics: list[str]) -> pd.DataFrame:
     """g: summed rows keyed by base_keys + item_id (+ extra out keys). Effect of each item vs the
     pooled baseline of all items within base_keys, aggregated to out_keys."""
@@ -162,6 +209,9 @@ def run(st: Store):
     fine = st.q(f"SELECT {', '.join(keys)}, count(*) n, {_sums(metrics)} FROM po GROUP BY ALL")
     min_n = int(cfg.get("min_purchases", 300))
     min_hero_n = int(cfg.get("min_hero_purchases", 150))
+    deff = output_deff(st, metrics)
+    log.info("output: match-clustered design effects, median by metric %s",
+             {m: round(float(deff[m].median()), 2) for m in metrics})
 
     io, hio, split = [], [], []
     for sc in scopes(s):
@@ -169,15 +219,16 @@ def run(st: Store):
         if f.empty:
             continue
         cell = f.groupby(["hero_id", "tier", "k", "item_id"]).sum(numeric_only=True).reset_index()
-        e = _effects(cell, ["hero_id", "tier", "k"], ["item_id"], metrics)
+        e = _inflate(_effects(cell, ["hero_id", "tier", "k"], ["item_id"], metrics), deff, metrics)
         e["scope"] = sc.name
         io.append(e[e.n >= min_n])
-        he = _effects(cell, ["hero_id", "tier", "k"], ["hero_id", "item_id"], ["dmg_out", "dmg_taken", "healing"]
-                      if "healing" in metrics else ["dmg_out", "dmg_taken"])
+        hm = ["dmg_out", "dmg_taken", "healing"] if "healing" in metrics else ["dmg_out", "dmg_taken"]
+        he = _inflate(_effects(cell, ["hero_id", "tier", "k"], ["hero_id", "item_id"], hm), deff, hm)
         he["scope"] = sc.name
         hio.append(he[he.n >= min_hero_n])
         cb = f.groupby(["hero_id", "tier", "k", "bucket", "item_id"]).sum(numeric_only=True).reset_index()
-        sb = _effects(cb, ["hero_id", "tier", "k", "bucket"], ["item_id", "bucket"], ["dmg_out", "dmg_taken"])
+        sb = _inflate(_effects(cb, ["hero_id", "tier", "k", "bucket"], ["item_id", "bucket"], ["dmg_out", "dmg_taken"]),
+                      deff, ["dmg_out", "dmg_taken"])
         sb["scope"] = sc.name
         split.append(sb)
     item_output = pd.concat(io, ignore_index=True)
@@ -194,6 +245,8 @@ def run(st: Store):
         SELECT bracket, match_mode, hero_id, tier, tick, bucket, item_id, count(*) n, sum(y - pe) r,
                sum(pe * (1 - pe)) v FROM b GROUP BY ALL
     """)
+    from .counters import _design_effects       # win residuals: the items stage's match-clustered design effects
+    wdeff = _design_effects(st)
     ws = []
     for sc in scopes(s):
         f = _scope_filter(wsplit, sc)
@@ -205,7 +258,7 @@ def run(st: Store):
         c["rr"] = c.r - c.n * c.b
         a = c.groupby(["item_id", "bucket"])[["n", "rr", "v"]].sum().reset_index()
         a["win_effect"] = a.rr / a.n
-        a["win_se"] = np.sqrt(a.v) / a.n
+        a["win_se"] = np.sqrt(a.v * a.item_id.map(wdeff.get(sc.name, {})).fillna(1.0)) / a.n
         a["scope"] = sc.name
         ws.append(a[["scope", "item_id", "bucket", "n", "win_effect", "win_se"]].rename(columns={"n": "win_n"}))
     state_split = pd.concat(split, ignore_index=True).merge(pd.concat(ws, ignore_index=True),
@@ -216,8 +269,8 @@ def run(st: Store):
     st.write("hero_item_output", hero_item_output)
     st.write("item_state_split", state_split)
     del fine
-    st.con.execute("DROP TABLE IF EXISTS po; DROP TABLE IF EXISTS iv")   # free memory for the enemy pass
-    run_enemy(st, items, heroes)
+    st.con.execute("DROP TABLE IF EXISTS po")   # free memory for the enemy pass; it reuses iv
+    run_enemy(st, items, heroes, iv_frac=frac)
 
 
 def _items_heroes(s):
@@ -226,13 +279,14 @@ def _items_heroes(s):
     return g.items.reset_index()[["item_id", "name", "slot", "tier", "cost"]], g.heroes["name"].to_dict()
 
 
-def run_enemy(st: Store, items=None, heroes=None):
+def run_enemy(st: Store, items=None, heroes=None, iv_frac: float | None = None):
     """item_vs_hero_output on its own match sample (analysis.output.enemy_sample_fraction).
 
     Memory-lean: each player's pre/post change per interval is computed once (eiv), and the
     purchase x enemy-player join (~6 rows per purchase) is streamed straight into a GROUP BY
     rather than materialized. Needs no scored purchases, so it can run alone
-    (python -m dla.analyze --only output_enemy)."""
+    (python -m dla.analyze --only output_enemy). iv_frac: iv is already built on that (larger or equal)
+    hash sample (from run): it is cut down to this pass's sample and columns instead of rebuilt."""
     s = st.s
     cfg = s["analysis"].get("output", {})
     if items is None:
@@ -240,7 +294,17 @@ def run_enemy(st: Store, items=None, heroes=None):
     frac = float(cfg.get("enemy_sample_fraction", 0.1))
     pred = "TRUE" if frac >= 1 else f"(hash(match_id) % 10000) < {int(frac * 10000)}"
     want = list(dict.fromkeys(ENEMY + ["dmg_taken", "bullet_in", "ability_in"]))
-    metrics = build_intervals(st, pred, want)
+    have = st.con.execute("SELECT count(*) FROM duckdb_tables() WHERE table_name = 'iv' AND temporary").fetchall()[0][0]
+    if have and iv_frac is not None and frac <= iv_frac:
+        cols = [r[0] for r in st.con.execute("DESCRIBE iv").fetchall()]
+        metrics = [m for m in want if m in cols]
+        for c in cols:
+            if c not in ("match_id", "player_slot", "team", "i", "t") and c not in metrics:
+                st.con.execute(f'ALTER TABLE iv DROP COLUMN "{c}"')
+        if frac < iv_frac:
+            st.con.execute(f"DELETE FROM iv WHERE NOT ({pred})")
+    else:
+        metrics = build_intervals(st, pred, want)
     em = [m for m in ENEMY if m in metrics]
     own = [m for m in ("dmg_taken", "bullet_in", "ability_in") if m in metrics]
     win = "OVER (PARTITION BY match_id, player_slot ORDER BY i)"
@@ -278,12 +342,24 @@ def run_enemy(st: Store, items=None, heroes=None):
         GROUP BY ALL
     """)
     allown = st.q(f"SELECT bracket, match_mode, tier, k, item_id, count(*) n, {_sums(own)} FROM pk GROUP BY ALL")
+    # every buyer in a match and interval shares the enemy's one change: match-clustered design effects
+    cm = w.groupby(["tier", "k", "enemy_hero"])[["n"] + [f"s_e_{m}" for m in em]].sum().reset_index()
+    for m in em:
+        cm[f"b_{m}"] = cm[f"s_e_{m}"] / cm.n
+    st.con.register("cm_df", cm[["tier", "k", "enemy_hero"] + [f"b_{m}" for m in em]])
+    edeff = _deff_from(st.q(_cluster_sql(f"""
+        SELECT pk.item_id, pk.match_id, {', '.join(f'e.d_{m} - c.b_{m} r_{m}' for m in em)}
+        FROM pk JOIN eiv e ON e.match_id = pk.match_id AND e.i = pk.k AND e.team <> pk.team
+        JOIN cm_df c ON c.tier = pk.tier AND c.k = pk.k AND c.enemy_hero = e.hero_id
+        WHERE {DEFF_SAMPLE.replace('match_id', 'pk.match_id')}""", em)), em)
+    st.con.unregister("cm_df")
+    log.info("enemy output: design effects, median by metric %s", {m: round(float(edeff[m].median()), 2) for m in em})
     st.con.execute("DROP TABLE IF EXISTS pk; DROP TABLE IF EXISTS eiv")
-    df = enemy_output(st, w, allown, own, em, items, heroes, cfg)
+    df = enemy_output(st, w, allown, own, em, items, heroes, cfg, edeff)
     st.write("item_vs_hero_output", df, meta={"enemy_sample_fraction": frac, "purchases": n})
 
 
-def enemy_output(st: Store, w, allown, own, em, items, heroes, cfg) -> pd.DataFrame:
+def enemy_output(st: Store, w, allown, own, em, items, heroes, cfg, edeff: pd.DataFrame | None = None) -> pd.DataFrame:
     """Per (item, enemy hero): your damage-taken change and the enemy's own output change after
     you buy, each vs purchases of the same tier/interval with that enemy present, minus the
     same item's effect in games without that enemy."""
@@ -296,6 +372,8 @@ def enemy_output(st: Store, w, allown, own, em, items, heroes, cfg) -> pd.DataFr
             continue
         f = f.groupby(["tier", "k", "item_id", "enemy_hero"]).sum(numeric_only=True).reset_index()
         withb = _effects(f, ["tier", "k", "enemy_hero"], ["item_id", "enemy_hero"], own + ecols)
+        if edeff is not None:
+            withb = _inflate(withb, edeff, em, prefix="e_")
         # own metrics without B: all purchases of the item minus those facing B
         a = _scope_filter(allown, sc).groupby(["tier", "k", "item_id"])[stat_cols(own)].sum().reset_index()
         rows = []
@@ -311,6 +389,8 @@ def enemy_output(st: Store, w, allown, own, em, items, heroes, cfg) -> pd.DataFr
         # enemy metrics: the item's average effect over all enemies (general, not hero-specific)
         fe = f.groupby(["tier", "k", "item_id"])[stat_cols(ecols)].sum().reset_index()
         general = _effects(fe, ["tier", "k"], ["item_id"], ecols)
+        if edeff is not None:
+            general = _inflate(general, edeff, em, prefix="e_")
         x = withb.merge(without.drop(columns="n"), on=["item_id", "enemy_hero"], suffixes=("", "_wo"))
         x = x.merge(general.drop(columns="n"), on="item_id", suffixes=("", "_wo"))
         for m in own + ecols:

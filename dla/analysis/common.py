@@ -55,6 +55,7 @@ class Store:
         self.con.execute("SET TimeZone='UTC'")
         self.con.execute(f"SET memory_limit='{s['clean'].get('memory_limit', '16GB')}'")
         self.con.execute(f"SET temp_directory='{(s.data_dir / 'duckdb_tmp').as_posix()}'")
+        self.con.execute("SET preserve_insertion_order=false")   # results never rely on row order
         for t in ["players", "matches", "purchases", "abilities", "accounts", "deaths"]:
             p = self.clean / f"{t}.parquet"
             if p.exists():
