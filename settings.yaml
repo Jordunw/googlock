@@ -9,11 +9,16 @@ paths:
 
 # ---- Balance window -------------------------------------------------------
 # Only matches played on the current balance state are analysed.
-# patch_start: ISO-8601 UTC timestamp, or "auto" = latest non-hero-lab changelog in
-# deadlock-data (date only, +1 day safety margin since Valve posts late PT).
+# patch_start: ISO-8601 UTC timestamp, or "auto" = when the latest non-hero-lab changelog in
+# deadlock-data was posted on Steam (exact time from the Steam news API) + auto_margin_min;
+# without network access, its date + 1 day + 10 h.
 patch:
-  patch_start: "2026-11-05T06:00:00Z" # "Minor Update - 11-04-2026" posted 2026-11-05 05:02 UTC
+  # "Minor Update - 11-29-2026" posted 2026-11-30 02:04:28 UTC (+30 min). The window includes
+  # "Minor Update - 11-30-2026" (posted 15:23 UTC; Mid-Boss rejuv timer and Unstable Rift only).
+  patch_start: "2026-11-30T02:35:00Z"
+  # previous windows: "2026-12-01T00:00:00Z" (auto, old date-only rule), "2026-11-05T06:00:00Z" (11-04 update)
   patch_end: null # null = now
+  auto_margin_min: 30 # minutes after the Steam post before the window starts (patch_start: auto)
 
 # ---- Match dump ingestion (https://deadlock-api.com/data-dumps) ------------
 ingest:
@@ -61,6 +66,8 @@ ingest:
       - abandon_match_time_s
       - party
       - player_rank_initial_display_rank
+      # the published in-game build the player had selected (0 = none): links build archetypes to builds
+      - hero_build_id
       - ability_stats
       - "items.item_id"
       - "items.game_time_s"
@@ -87,6 +94,9 @@ ingest:
       - "stats.heal_prevented"
       - "stats.heal_lost"
       - "stats.player_barriering"
+      # support output: healing / barriers given to teammates (per tick, cumulative)
+      - "stats.teammate_healing"
+      - "stats.teammate_barriering"
       - "stats.max_health"
       - "stats.tech_power"
       - "stats.weapon_power"
@@ -94,7 +104,12 @@ ingest:
       - "death_details.game_time_s"
       - "death_details.killer_player_slot"
       - "death_details.death_duration_s"
-      # ranked season / interval (Season 2 started 2026-11-18)
+      # seconds from the first damage to the death (burst / time-to-kill, per death)
+      - "death_details.time_to_kill_s"
+      # where the victim died and where the killer stood (x, y, z): kill distance, map positions
+      - "death_details.death_pos"
+      - "death_details.killer_pos"
+      # ranked season / interval (Beta Season 2 started at the 2026-11-05 20:07-20:25 UTC downtime)
       - rank_interval
   # Computed columns (DuckDB SQL over the remote row), stored instead of raw heavy columns.
   derived:
@@ -160,6 +175,15 @@ skill:
     Ascendant+: [10, 11]
   focus_bracket: Sentinel-Ritualist
   exclude_below_tier: 4 # Initiate-Acolyte excluded everywhere (new players + smurfs)
+  # Whether a match passes exclude_below_tier is judged from the mean rank of its players whose rank
+  # is known, once it has at least scope_min_known_players of them (one known player agrees with the
+  # full 12-player decision in 96.9% of ranked matches). Matches with fewer known players have
+  # unknown skill: unknown_skill_in_scope true keeps them in the pooled scopes (the old behaviour),
+  # false drops them. In the 2026-11-05 window they were 53% of the pooled scope and skewed low
+  # (56% of their known players were Initiate-Acolyte vs 21% elsewhere).
+  # Rebuild with `python -m dla.load --matches-only` after changing.
+  scope_min_known_players: 1
+  unknown_skill_in_scope: false
   # Unranked matches have no badge; a match's skill is estimated from the ranked badges of
   # its players (from their own ranked games this window). Need this many known players:
   # Ranked matchmaking is tight: bracket from 3 random players agrees with all 12 in 96% of
@@ -178,15 +202,16 @@ skill:
 # ---- Analysis parameters -----------------------------------------------------
 analysis:
   # Purchase- and death-level stages (items, counters) run on a stable hash sample of
-  # matches to bound memory/disk. Hero stages always use every match.
-  heavy_sample_fraction: 0.4
+  # matches to bound memory/disk. Hero stages always use every match. Sized so the sampled match
+  # count stays at or below what fit in memory before (0.4 x 2.7M matches in the 11-05 window).
+  heavy_sample_fraction: 1.0
   heroes:
     min_games: 2000 # below this a hero is flagged low_sample in a scope
     min_pair_games: 1000 # counters / synergies
     l2: 1.0 # ridge penalty of the hero-strength logistic model
   items:
     max_tick_min: 60 # state ticks (stats snapshots: 3-min to 15:00, then 5-min) up to here; later buys use the last
-    state_model_sample_matches: 400000
+    state_model_sample_matches: 100000 # player rows (12 per match per tick): ~1.2M rows per tick
     min_purchases: 2000
     min_hero_purchases: 300
     # Bought by at least this share of a hero's players = "core" on that hero. Core items
@@ -198,12 +223,44 @@ analysis:
     min_purchases: 1000 # item x enemy-hero purchases for the win signal
     time_bucket_s: 300 # strata width for the kill-share analysis
     min_kill_events: 200
+    kill_chunks: 32 # kill-share sums are built over this many match-hash chunks (memory; 16 ran out at 866k matches); results do not change
+    min_ttk_events: 200 # holder deaths to / kills on the hero for the time-to-kill signal
+    b_state: # the with-B baseline of the win signal is per state of B at the purchase tick (counters are bought vs a fed B)
+      share_cuts: [-0.06, 0.04] # B's souls share within its team (x6 - 1): terciles
+      kd_cuts: [-1, 1] # B's kills - deaths: < -1 | -1..1 | > 1 (~terciles)
   output: # before-vs-after purchase output change (dla/analysis/output.py)
-    sample_fraction: 0.15 # absolute share of matches (<= heavy_sample_fraction)
+    sample_fraction: 0.5 # absolute share of matches (<= heavy_sample_fraction)
     min_purchases: 300
     min_hero_purchases: 150
     min_enemy_purchases: 300
-    enemy_sample_fraction: 0.10 # own match sample for the per-enemy pass (purchase x enemy join is memory-heavy)
+    enemy_sample_fraction: 0.35 # own match sample for the per-enemy pass (purchase x enemy join is memory-heavy)
+  cc: # crowd control (dla/analysis/cc.py; mechanics in dla/cc_rules.yaml)
+    sample_fraction: 0.5 # matches for the provocation model (hash sample)
+    response_sample_fraction: 0.5 # matches for the counter-response model
+    response_landmarks_s: [540, 900, 1200, 1500] # stats ticks at which enemy CC holdings are read
+    response_window_s: 300 # counter bought within this long after the landmark
+    holding_minutes: [10, 15, 20, 25, 30] # counter holding shares per hero
+    channels: # what enemy CC does to its targets (dla/analysis/cc_channels.py, stage cc_channels)
+      sample_fraction: 0.25 # matches (hash sample); rows = players x landmarks
+      landmarks_s: [540, 900, 1200, 1500, 1800] # stats ticks; each window runs to the next tick
+      lane_until_s: 720 # the lane-opponent split is read at landmarks up to here
+      lam_main: 1.0 # L2 on fixed effects and shared effects
+      lam_dev: 4.0 # L2 on per-hero deviations (prior sd 0.5 around the all-hero effect)
+      min_exposed: 300 # rows needed to report a hero x item (x counter) effect (time to kill: a tenth)
+  builds: # build archetypes and swap suggestions (dla/analysis/builds.py, Builds tab)
+    horizon_min: 30 # a build = the distinct items bought in the first 30 minutes (consumed components excluded)
+    bracket: null # bracket whose winners define the archetypes (null = skill.focus_bracket)
+    k_max: 4 # up to 4 archetypes per hero
+    min_share: 0.12 # every archetype holds >= 12% of the discovery players
+    core_share: 0.4 # an item is in an archetype's core list when >= 40% of its players have it
+    min_players: 400
+    swap_margin: 0.5 # suggest an alternative when its score beats the core item's by this (SDs)
+    min_evidence: 0.5 # ... and its measured effect on the hero is better by this many SEs of the difference
+    weights: { hero_effect: 1.0, fit: 0.5, value: 0.5 } # the swap score: z-scores of these
+    lookup_build_names: true # name the in-game builds players used (deadlock-api builds endpoint; only build ids are sent; cached)
+  abilities: # ability point order and T3 timing (dla/analysis/abilities.py)
+    sample_fraction: 0.5 # of the heavy sample's matches
+    min_n: 200 # players for a hero x ability row
   fits:
     min_heroes_for_fit: 10 # heroes with purchases needed to learn an item's profile fit
     ridge_alpha: 10.0
@@ -329,6 +386,14 @@ item_value:
     long_fights: { combat_s: 30 }
     teamfight: { targets: 3.0, combat_s: 25 }
 
+# ---- Dashboard (python -m dla.dashboard) ----
+# The page is a React page in the personal site repo; the exporter writes its data there:
+# commit + push the site afterwards (Vercel redeploys on push). --out DIR writes elsewhere.
+dashboard:
+  site_dir: ../../jordun.com # Next.js site repo, relative to this folder (null = <data_dir>/dashboard/data)
+  data_path: public/data/deadlock-meta # JSON tables, served at /data/deadlock-meta/
+  engine_path: src/app/deadlock-meta-analyzer/_lib/itemvalue.js # copy of dla/itemvalue.js the page runs
+
 # ---- Counterbuy planner (dashboard tab; every number is adjustable on the page) ----
 counterbuy:
   # how strongly an item counters one enemy hero: these signals from the Item counters tab, each
@@ -337,9 +402,11 @@ counterbuy:
     delta: 1.0 # extra win effect when that hero is an enemy
     kill_odds: 0.5 # holders kill that hero disproportionately often
     protection: 0.5 # holders die to that hero less often
-    enemy_dmg: 0.4 # that hero's damage output drops after the purchase
+    enemy_dmg: 0.2 # that hero's damage output drops after the purchase (to all players: a weak, diluted signal)
     enemy_heal: 0.2 # ... its healing drops
     dmg_taken: 0.3 # the buyer takes less damage from that hero
+    ttk_survive: 0.4 # holders take longer to die when that hero gets the kill (time to kill, pair level)
+    ttk_kill: 0.4 # holders kill that hero faster
   threat_per_sd: 0.5 # weight of an enemy = 1 + this x (how hard it counters your hero, in SDs of matchups)
   negative_factor: 0.5 # items that are bad against an enemy count this share of the penalty
   fit_weight:

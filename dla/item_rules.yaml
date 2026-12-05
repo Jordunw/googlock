@@ -15,8 +15,10 @@
 #   skip:  property keys to ignore on this item
 #   uses_per_min / uptime: replace the computed activations per fight / buff uptime
 #                ('per_shot' = on-hit chance x hero hits in the fight)
-#   trigger: cast | imbued_cast | melee | headshot -> caps procs at triggers_per_fight
+#   trigger: cast | imbued_cast | melee | headshot | hit -> caps procs at triggers_per_fight (hit: the hero's
+#            bullet hits on heroes)
 #   remap: {PropertyKey: kind} for this item only
+#   factor: {PropertyKey: x} multiplies that property's value on this item only (on top of the generic factor)
 #   note:  shown in the dashboard next to the item
 
 properties:
@@ -67,7 +69,7 @@ properties:
   ImbueAbilityLifesteal: {kind: lifesteal_spirit, factor: 0.25}   # imbued ability only
   HealAmpCastPercent: heal_amp
   HealAmpRegenPercent: ignore           # counted with HealAmpCastPercent
-  HealthStealPctHero: ignore            # Siphon Bullets modelled in items:
+  HealthStealPctHero: {kind: max_hp_steal, dur_key: StealDuration}   # Siphon Bullets: % of enemy max HP per proc
   # ---- weapon --------------------------------------------------------------------
   BaseAttackDamagePercent: weapon_pct
   BaseAttackDamagePercentBonus: {kind: weapon_pct, cond: low_hp}   # vs enemies < 50% hp
@@ -158,6 +160,7 @@ properties:
   MagicResistReduction: enemy_spirit_resist_down
   MagicIncreasePerStack: {kind: enemy_spirit_resist_down, per_stack: true, factor: -1}   # positive = more damage taken
   OutgoingDamagePenaltyPercent: enemy_damage_down
+  BonusDamagePercent: damage_amp       # % more of all own damage (an amp: stacks diminishingly with the kit's)
   TechDamageReduction: enemy_spirit_damage_down
   FireRateSlow: enemy_fire_rate_down
   HealAmpReceivePenaltyPercent: enemy_heal_down
@@ -183,7 +186,10 @@ properties:
   AirControlPercent: ignore
   AirMoveIncreasePercent: ignore
   AirControlPercentBarrier: ignore
-  SlideScale: ignore
+  # Bullets fired while sliding cost no ammo (an empty magazine still cannot fire), so longer slides act as a
+  # bigger magazine. (assumed) 20% of a fight's shots are fired while sliding: +35% slide -> 27% -> effective
+  # clip x 0.8/0.73 = +9.6%, +50% -> +14.3%; ~0.28% clip per 1% slide
+  SlideScale: {kind: clip_pct, factor: 0.28}
   Stamina: stamina
   StaminaCooldownReduction: {kind: stamina, factor: 0.05}   # 20% stamina recovery ~ 1 stamina
   MaxStaminaRestore: ignore
@@ -262,7 +268,7 @@ items:
     note: CC immunity for 5.5 s
   upgrade_cheat_death:
     add: [{kind: hp_pct_full, value: 40, use: proc}]
-    note: survives one lethal hit per 90 s, ~+40% of max HP when it triggers
+    note: survives one lethal hit per cooldown, ~+40% of max HP when it triggers
   upgrade_critshot:
     add: [{kind: weapon_pct, value: 25, use: always}]
     note: 25% chance for +100% damage
@@ -270,18 +276,30 @@ items:
     add: [{kind: weapon_pct, value: 39, use: always}]
     note: 65% damage to 2 extra targets, ~30% of shots have a second hero in range
   upgrade_siphon_bullets:
-    add: [{kind: hp, value: 250, use: always}]
-    note: steals max HP per hero hit; ~10 stacks held on average
+    trigger: hit
+    note: a bullet hit steals HealthStealPctHero % of the enemy's max HP once per proc cooldown, each steal held StealDuration s; the stolen max HP is valued as your extra HP (the enemy's loss is not priced)
   upgrade_spellbreaker:
     add: [{kind: resist_spirit, value: 20, use: always}]
     note: -65% spirit damage after a 175-damage burst, every 9 s
   upgrade_reinforcing_casings:
     add: [{kind: resist_bullet, value: 20, use: always}]
     note: stacks +2% bullet resist per hit up to 30; ~10 stacks
-  upgrade_glitch:
+  upgrade_glitch:                      # Cursed Relic
+    remap: {OutgoingDamagePenaltyPercent: self_damage_pct}
     add: [{kind: silence_s, value: 3.25, use: active}, {kind: disarm_s, value: 3.25, use: active}]
+    note: the curse silences and disarms the target; its damage penalty is on you ("Your own Damage Output is reduced for the duration")
+  upgrade_rupture:                     # Decay
+    factor: {DotHealthPercent: 0.54}
+    note: "damage per second is a % of the target's current health, so 0.54 x the max-health reading: ~60% of max health at the cast (as CurrentHealthDamage) x 0.90 because each tick takes its % of what is left (1 - (1 - 0.0195)^12 vs 12 x 0.0195); non-lethal"
+  upgrade_aprounds:                    # Armor Piercer
+    remap: {ProcChance: bullet_resist_ignore}
+    note: ProcChance % of bullets ignore the enemy's bullet resist (the stage's bullet_resist)
+  upgrade_melee_rebuttal:             # Rebuttal
+    factor: {BonusDamagePercent: 0.15}
+    note: "+BonusDamagePercent damage for BuffDuration after a successful parry of an enemy hero; (assumed) one successful parry per ~40 s of fighting -> up 15% of the time"
   upgrade_phantom_strike:
-    add: [{kind: disarm_s, value: 1.5, use: active}]
+    add: [{kind: disarm_s, value: 3, use: active}]
+    note: every debuff (disarm, slow) lasts 3 s (confirmed); the target is pulled out of the air
   upgrade_proc_silence:
     skip: [SilenceDuration]
     add: [{kind: silence_s, value: 2.5, use: proc, cooldown: 10}]

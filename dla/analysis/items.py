@@ -40,11 +40,35 @@ from .common import Scope, Store, bh_fdr, eb_shrink_effect, scopes, z_pvalue
 
 log = logging.getLogger("dla.analysis.items")
 
-STATE_FEATS = ["lead_k", "lead_rel", "kill_diff", "skill_diff", "draft_diff", "side", "side_ranked"]
+# Game state from one player's side: team souls lead (absolute, relative), team kill lead (enemy deaths
+# minus own deaths), skill and draft difference, side, plus the player's own share of the team's souls and
+# own kills - deaths (so purchases by fed players are compared with what a fed player wins anyway).
+TEAM_FEATS = ["lead_k", "lead_rel", "kill_diff", "skill_diff", "draft_diff", "side", "side_ranked"]
+OWN_FEATS = ["own_share", "own_kd"]
+STATE_FEATS = TEAM_FEATS + OWN_FEATS
+
+
+def _sign(team_col: str) -> str:
+    return f"(CASE WHEN {team_col} = 'Team0' THEN 1.0 ELSE -1.0 END)"
+
+
+def _player_feats(s: str, sg: str, own_share: str, own_kd: str, kill_diff: str | None = None) -> dict[str, str]:
+    """SQL for each state feature from a player's side: s = the state row (Team0 perspective), sg = +1/-1."""
+    f = {k: f"{sg} * {s}.{k}" for k in TEAM_FEATS}
+    if kill_diff is not None:
+        f["kill_diff"] = kill_diff
+    f["side"] = sg
+    f["own_share"], f["own_kd"] = own_share, own_kd
+    return f
+
+
+def _lin(feats: dict[str, str], c: str = "c") -> str:
+    return " + ".join(f"({feats[k]}) * {c}.{k}" for k in STATE_FEATS)
 
 
 def build_state(st: Store, max_tick: int):
-    """Team-0 perspective state per (match, tick). Tick 0 = pre-game (only draft/skill)."""
+    """state: Team-0 perspective per (match, tick); tick 0 = pre-game (only draft/skill).
+    pstate: each player's own souls share within the team and kills - deaths per (match, slot, tick)."""
     strength = pd.read_parquet(st.results / "hero_strength.parquet")
     strength = strength[strength.scope == "All"][["hero_id", "strength_logit"]]
     st.con.register("strength_df", strength)
@@ -57,19 +81,28 @@ def build_state(st: Store, max_tick: int):
     # Stats snapshots: every 3 min to 15:00, then every 5 min, plus one at match end. The
     # end-of-match point is dropped (it leaks the result); the rest are the state ticks.
     st.con.execute(f"""
+        CREATE OR REPLACE TEMP TABLE tk AS
+        SELECT * FROM (
+          SELECT match_id, player_slot, team, unnest(stats_time_stamp_s)::INT t, unnest(stats_net_worth)::DOUBLE nw,
+                 unnest(stats_kills)::DOUBLE k, unnest(stats_deaths)::DOUBLE d,
+                 generate_subscripts(stats_time_stamp_s, 1) i, len(stats_time_stamp_s) n_ticks
+          FROM players_s)
+        WHERE i < n_ticks AND t <= {max_tick} AND t % 60 = 0
+    """)
+    st.con.execute("""
+        CREATE OR REPLACE TEMP TABLE pstate AS
+        SELECT match_id, player_slot, t,
+               nw * 6 / greatest(sum(nw) OVER (PARTITION BY match_id, team, t), 1) - 1 own_share, k - d own_kd
+        FROM tk
+    """)
+    st.con.execute("""
         CREATE OR REPLACE TEMP TABLE state AS
-        WITH tk AS (
-          SELECT match_id, team, unnest(stats_time_stamp_s)::INT t, unnest(stats_net_worth)::DOUBLE nw,
-                 unnest(stats_kills)::DOUBLE k, generate_subscripts(stats_time_stamp_s, 1) i,
-                 len(stats_time_stamp_s) n_ticks
-          FROM players_s
-        ), ag AS (
+        WITH ag AS (
           SELECT match_id, t,
                  sum(CASE WHEN team = 'Team0' THEN nw ELSE -nw END)::DOUBLE lead,
                  sum(nw)::DOUBLE total,
-                 sum(CASE WHEN team = 'Team0' THEN k ELSE -k END)::DOUBLE kill_diff
-          FROM tk WHERE i < n_ticks AND t <= {max_tick} AND t % 60 = 0
-          GROUP BY ALL HAVING count(*) = 12
+                 sum(CASE WHEN team = 'Team1' THEN d ELSE -d END)::DOUBLE kill_diff
+          FROM tk GROUP BY ALL HAVING count(*) = 12
         ), zero AS (SELECT match_id, 0 t, 0.0 lead, 0.0 total, 0.0 kill_diff FROM matches_s)
         SELECT a.match_id, a.t, a.lead / 1000 lead_k, a.lead / greatest(a.total, 1) lead_rel, a.kill_diff,
                coalesce(m.skill_step_diff, 0) skill_diff, coalesce(d.draft_diff, 0) draft_diff,
@@ -78,13 +111,25 @@ def build_state(st: Store, max_tick: int):
         FROM (SELECT * FROM ag UNION ALL SELECT * FROM zero) a
         JOIN matches_s m USING (match_id) LEFT JOIN draft d USING (match_id)
     """)
+    st.con.execute("DROP TABLE tk")
+
+
+def _state_rows(st: Store, where: str) -> pd.DataFrame:
+    """One row per player per tick, features from the player's side (STATE_FEATS) + won."""
+    f = _player_feats("s", _sign("p.team"), "coalesce(ps.own_share, 0)", "coalesce(ps.own_kd, 0)")
+    return st.q(f"""
+        SELECT s.match_id, s.t, {', '.join(f'{v} AS {k}' for k, v in f.items())}, p.won::INT y
+        FROM state s JOIN players_s p USING (match_id)
+        LEFT JOIN pstate ps ON ps.match_id = s.match_id AND ps.player_slot = p.player_slot AND ps.t = s.t
+        WHERE {where}
+    """)
 
 
 def fit_state_model(st: Store, sample_matches: int, seed: int = 0):
-    df = st.q(f"""
-        SELECT * FROM state WHERE in_scope AND match_id IN (
-          SELECT match_id FROM matches_s WHERE in_scope USING SAMPLE reservoir({int(sample_matches)} ROWS) REPEATABLE ({seed}))
-    """)
+    """P(the player's team wins | state at tick t), one logistic model per tick over player rows (both
+    teams' players, so the model is symmetric without an intercept)."""
+    df = _state_rows(st, f"""s.in_scope AND s.match_id IN (
+          SELECT match_id FROM matches_s WHERE in_scope USING SAMPLE reservoir({int(sample_matches)} ROWS) REPEATABLE ({seed}))""")
     rng = np.random.default_rng(seed)
     test_ids = set(rng.choice(df.match_id.unique(), size=max(1, df.match_id.nunique() // 5), replace=False))
     is_test = df.match_id.isin(test_ids).to_numpy()
@@ -93,37 +138,74 @@ def fit_state_model(st: Store, sample_matches: int, seed: int = 0):
         tr, te = g[~is_test[g.index]], g[is_test[g.index]]
         if len(tr) < 2000:
             continue
-        # symmetric augmentation: mirror to Team1 perspective (side terms flip sign)
-        X = tr[STATE_FEATS].to_numpy()
-        Xa = np.vstack([X, -X])
-        ya = np.concatenate([tr.y0, 1 - tr.y0])
-        mdl = LogisticRegression(C=10.0, fit_intercept=False, max_iter=1000).fit(Xa, ya)
+        mdl = LogisticRegression(C=10.0, fit_intercept=False, max_iter=1000).fit(tr[STATE_FEATS].to_numpy(), tr.y)
         c = dict(zip(STATE_FEATS, mdl.coef_[0]), t=t, n_train=len(tr))
         coefs.append(c)
         if len(te):
             p = expit(te[STATE_FEATS].to_numpy() @ mdl.coef_[0])
-            calib.append(dict(t=t, n_test=len(te), auc=roc_auc_score(te.y0, p) if te.y0.nunique() > 1 else np.nan,
-                              log_loss=log_loss(te.y0, p, labels=[0, 1]), mean_p=p.mean(), mean_y=te.y0.mean()))
+            calib.append(dict(t=t, n_test=len(te), auc=roc_auc_score(te.y, p) if te.y.nunique() > 1 else np.nan,
+                              log_loss=log_loss(te.y, p, labels=[0, 1]), mean_p=p.mean(), mean_y=te.y.mean()))
     coefs = pd.DataFrame(coefs)
-    log.info("state model calibration:\n%s", pd.DataFrame(calib).round(3).to_string())
+    log.info("state model calibration (player rows):\n%s", pd.DataFrame(calib).round(3).to_string())
     return coefs, pd.DataFrame(calib)
 
 
-def score_purchases(st: Store, coefs: pd.DataFrame):
+def score_events(st: Store, coefs: pd.DataFrame, src: str, out: str, payload: list[str], tcol: str = "buy_t"):
+    """P(win | state at the second of each event) for per-player events in src (a relation with match_id,
+    player_slot, hero_id, team, won, the event second `tcol` and the `payload` columns) -> temp table `out`:
+    match_id, player_slot, hero_id, team, y, payload..., tcol, tick, pe, bracket, match_mode, in_scope.
+    Souls are only known at the stats ticks (the last tick at or before the event); deaths and kills are
+    counted up to the event second from death_details, so a fight lost or won since the tick is not missed.
+    Coefficients: the tick's. Used for purchases (scored) and ability upgrades."""
     st.con.register("coef_df", coefs)
-    lin = " + ".join(f"s.{f} * c.{f}" for f in STATE_FEATS)
-    st.con.execute(f"""
-        CREATE OR REPLACE TEMP TABLE scored AS
-        SELECT pu.match_id, pu.player_slot, pu.hero_id, pu.team, pu.won::INT y, pu.item_id, pu.tier, pu.cost,
-               pu.buy_t, pu.removed_how, s.t tick,
-               CASE WHEN pu.team = 'Team0' THEN 1 / (1 + exp(-({lin}))) ELSE 1 / (1 + exp({lin})) END pe,
-               m.bracket, m.match_mode, m.in_scope
-        FROM purchases_s pu
-        JOIN matches_s m USING (match_id)
-        ASOF JOIN state s ON s.match_id = pu.match_id AND s.t <= pu.buy_t
-        JOIN coef_df c ON c.t = s.t
+    # cumulative deaths per team / per player and kills per player, one row per (.., second)
+    st.con.execute("""
+        CREATE OR REPLACE TEMP TABLE c_team AS SELECT match_id, victim_team team, t,
+          sum(count(*)) OVER (PARTITION BY match_id, victim_team ORDER BY t) n FROM deaths_s GROUP BY match_id, victim_team, t;
+        CREATE OR REPLACE TEMP TABLE c_died AS SELECT match_id, victim_slot slot, t,
+          sum(count(*)) OVER (PARTITION BY match_id, victim_slot ORDER BY t) n FROM deaths_s GROUP BY match_id, victim_slot, t;
+        CREATE OR REPLACE TEMP TABLE c_kill AS SELECT match_id, killer_slot slot, t,
+          sum(count(*)) OVER (PARTITION BY match_id, killer_slot ORDER BY t) n FROM deaths_s
+          WHERE killer_hero IS NOT NULL AND killer_slot <> victim_slot GROUP BY match_id, killer_slot, t;
     """)
-    st.con.execute("UPDATE scored SET pe = least(greatest(pe, 1e-4), 1 - 1e-4)")
+    sg = _sign("x.team")
+    f = _player_feats("x", sg, "coalesce(ps.own_share, 0)", "x.own_kills - x.own_deaths",
+                      kill_diff="x.enemy_deaths - x.team_deaths")
+    pa = "".join(f"pu.{c}, " for c in payload)
+    px = "".join(f"x.{c}, " for c in payload)
+    st.con.execute(f"""
+        CREATE OR REPLACE TEMP TABLE {out} AS
+        WITH a AS (
+          SELECT pu.match_id, pu.player_slot, pu.hero_id, pu.team, pu.won::INT y, {pa}
+                 pu.{tcol}, s.t tick, s.lead_k, s.lead_rel, s.skill_diff, s.draft_diff, s.side_ranked,
+                 m.bracket, m.match_mode, m.in_scope,
+                 CASE WHEN pu.team = 'Team0' THEN 'Team1' ELSE 'Team0' END enemy
+          FROM {src} pu
+          JOIN matches_s m USING (match_id)
+          ASOF JOIN state s ON s.match_id = pu.match_id AND s.t <= pu.{tcol}
+        ), x AS (
+          SELECT a.*, coalesce(ct.n, 0) team_deaths, coalesce(ce.n, 0) enemy_deaths,
+                 coalesce(cd.n, 0) own_deaths, coalesce(ck.n, 0) own_kills
+          FROM a
+          ASOF LEFT JOIN c_team ct ON ct.match_id = a.match_id AND ct.team = a.team AND a.{tcol} > ct.t
+          ASOF LEFT JOIN c_team ce ON ce.match_id = a.match_id AND ce.team = a.enemy AND a.{tcol} > ce.t
+          ASOF LEFT JOIN c_died cd ON cd.match_id = a.match_id AND cd.slot = a.player_slot AND a.{tcol} > cd.t
+          ASOF LEFT JOIN c_kill ck ON ck.match_id = a.match_id AND ck.slot = a.player_slot AND a.{tcol} > ck.t
+        )
+        SELECT x.match_id, x.player_slot, x.hero_id, x.team, x.y, {px}x.{tcol},
+               x.tick, 1 / (1 + exp(-({_lin(f)}))) pe, x.bracket, x.match_mode, x.in_scope
+        FROM x
+        LEFT JOIN pstate ps ON ps.match_id = x.match_id AND ps.player_slot = x.player_slot AND ps.t = x.tick
+        JOIN coef_df c ON c.t = x.tick
+    """)
+    st.con.execute("DROP TABLE c_team; DROP TABLE c_died; DROP TABLE c_kill")
+    st.con.execute(f"UPDATE {out} SET pe = least(greatest(pe, 1e-4), 1 - 1e-4)")
+    st.con.unregister("coef_df")
+
+
+def score_purchases(st: Store, coefs: pd.DataFrame):
+    """P(win | state when the item was bought) per purchase (see score_events) -> temp table scored."""
+    score_events(st, coefs, "purchases_s", "scored", ["item_id", "tier", "cost", "removed_how"], "buy_t")
 
 
 def _effects(st: Store, sc: Scope, by_hero: bool, min_n: int) -> pd.DataFrame:
@@ -135,22 +217,29 @@ def _effects(st: Store, sc: Scope, by_hero: bool, min_n: int) -> pd.DataFrame:
         ), r AS (
           SELECT s.*, (s.y - s.pe) - base.b AS rr FROM scored s
           JOIN base USING ({hero_g} tier, tick) WHERE {w.replace('in_scope', 's.in_scope')}
+        ), main AS (
+          SELECT {hero_g} item_id, count(*) n, avg(y) raw_win_rate, avg(pe) expected_win_rate,
+                 avg(rr) effect, sqrt(sum(pe * (1 - pe))) / count(*) effect_se_model,
+                 median(buy_t) / 60 median_buy_min,
+                 avg(coalesce(removed_how = 'sold', false)::INT) sold_rate, avg(coalesce(removed_how = 'upgraded', false)::INT) upgraded_rate
+          FROM r GROUP BY ALL
+        ), cl AS (   -- per match: purchases in one match share its outcome
+          SELECT {hero_g} item_id, match_id, count(*)::DOUBLE nc, sum(rr) sc FROM r GROUP BY ALL
+        ), clag AS (
+          SELECT {hero_g} item_id, sum(sc * sc) cq, sum(sc * nc) csn, sum(nc * nc) cnn FROM cl GROUP BY ALL
         )
-        SELECT {hero_g} item_id, count(*) n, avg(y) raw_win_rate, avg(pe) expected_win_rate,
-               avg(rr) effect, sqrt(sum(pe * (1 - pe))) / count(*) effect_se,
-               median(buy_t) / 60 median_buy_min,
-               avg(coalesce(removed_how = 'sold', false)::INT) sold_rate, avg(coalesce(removed_how = 'upgraded', false)::INT) upgraded_rate
-        FROM r GROUP BY ALL
+        SELECT main.*, clag.cq, clag.csn, clag.cnn FROM main JOIN clag USING ({hero_g} item_id)
     """)
+    # match-clustered (CR0) variance of the mean residual; effect_se = the larger of it and the model SE
+    var_cl = (df.cq - 2 * df.effect * df.csn + df.effect ** 2 * df.cnn) / df.n.astype(float) ** 2
+    df["effect_se_cluster"] = np.sqrt(var_cl.clip(lower=0))
+    df["effect_se"] = np.maximum(df.effect_se_model, df.effect_se_cluster)
+    df = df.drop(columns=["cq", "csn", "cnn"])
     df["p_value"] = z_pvalue(df.effect, df.effect_se)
     df["q_value"] = bh_fdr(df.p_value)
     df["low_sample"] = df.n < min_n
     df["scope"] = sc.name
     return df
-
-
-def _team_pe(lin: str) -> str:
-    return f"CASE WHEN x.team = 'Team0' THEN 1 / (1 + exp(-({lin}))) ELSE 1 / (1 + exp({lin})) END"
 
 
 def descendants(items: pd.DataFrame) -> dict[int, set[int]]:
@@ -191,7 +280,7 @@ def core_items(st: Store, he: pd.DataFrame, items: pd.DataFrame, coefs: pd.DataF
     st.con.register("core_df", keys[["hero_id", "item_id", "L"]])
     st.con.register("sat_df", sat)
     st.con.register("coef_df", coefs)
-    lin = " + ".join(f"s.{f} * c.{f}" for f in STATE_FEATS)
+    f = _player_feats("s", _sign("p.team"), "coalesce(ps.own_share, 0)", "coalesce(ps.own_kd, 0)")
     # Materialized in steps: the single multi-join query trips a DuckDB 2.0 optimizer assertion
     # ("dict-surviving join ... build pipeline is not single-source") on the full dataset.
     st.con.execute("""
@@ -202,10 +291,11 @@ def core_items(st: Store, he: pd.DataFrame, items: pd.DataFrame, coefs: pd.DataF
     st.con.execute(f"""
         CREATE OR REPLACE TEMP TABLE core_x AS
         SELECT p.match_id, p.player_slot, p.hero_id, p.won::INT y, m.bracket::VARCHAR bracket,
-               m.match_mode::VARCHAR match_mode, k.item_id, k.L, {_team_pe(lin).replace('x.team', 'p.team')} pe
+               m.match_mode::VARCHAR match_mode, k.item_id, k.L, 1 / (1 + exp(-({_lin(f)}))) pe
         FROM players_s p JOIN matches_s m USING (match_id)
         JOIN core_df k ON k.hero_id = p.hero_id
         JOIN state s ON s.match_id = p.match_id AND s.t = k.L
+        LEFT JOIN pstate ps ON ps.match_id = p.match_id AND ps.player_slot = p.player_slot AND ps.t = s.t
         JOIN coef_df c ON c.t = s.t
         WHERE m.in_scope
     """)
@@ -252,6 +342,54 @@ def core_items(st: Store, he: pd.DataFrame, items: pd.DataFrame, coefs: pd.DataF
     return df[df.core].drop(columns="core")
 
 
+def _scoring_code() -> str:
+    """Hash of the code that decides the scores (state, state model, scoring), not of the rest of the module."""
+    import hashlib
+    import inspect
+    fns = [_sign, _player_feats, _lin, build_state, _state_rows, fit_state_model, score_events, score_purchases]
+    src = "".join(inspect.getsource(f) for f in fns) + repr((TEAM_FEATS, OWN_FEATS))
+    return hashlib.sha1(src.encode()).hexdigest()
+
+
+def _scored_fingerprint(st: Store) -> dict:
+    """What the scored purchases depend on: the clean tables, the match sample, the items settings, the
+    draft strengths and the scoring code. A saved copy is reused only when all of it matches."""
+    clean = {t: (st.clean / f"{t}.parquet").stat().st_mtime for t in ("players", "matches", "purchases", "deaths")}
+    code = _scoring_code()
+    return dict(clean=clean, sample=st.sample_pred, items=st.s["analysis"]["items"], code=code,
+                strength=(st.results / "hero_strength.parquet").stat().st_mtime)
+
+
+def _scored_paths(st: Store):
+    work = st.s.data_dir / "work"
+    work.mkdir(exist_ok=True)
+    return work / "scored.parquet", work / "scored.meta.json"
+
+
+def save_scored(st: Store):
+    import json
+    data, meta = _scored_paths(st)
+    st.con.execute(f"COPY scored TO '{data.as_posix()}' (FORMAT parquet, COMPRESSION zstd)")
+    meta.write_text(json.dumps(_scored_fingerprint(st), default=str))
+    # read it from disk from now on rather than holding ~150M rows in memory for the later stages
+    st.con.execute(f"DROP TABLE scored; CREATE OR REPLACE VIEW scored AS SELECT * FROM '{data.as_posix()}'")
+    log.info("saved scored purchases to %s", data)
+
+
+def load_scored(st: Store) -> bool:
+    """Reuse the scored purchases a previous items run saved, if nothing they depend on changed."""
+    import json
+    data, meta = _scored_paths(st)
+    if not (data.exists() and meta.exists()):
+        return False
+    if json.loads(meta.read_text()) != json.loads(json.dumps(_scored_fingerprint(st), default=str)):
+        log.info("saved scored purchases are stale; rescoring")
+        return False
+    st.con.execute(f"CREATE OR REPLACE VIEW scored AS SELECT * FROM '{data.as_posix()}'")
+    log.info("reusing scored purchases from %s", data)
+    return True
+
+
 def run(st: Store):
     s = st.s
     cfg = s["analysis"]["items"]
@@ -261,7 +399,9 @@ def run(st: Store):
     coefs, calib = fit_state_model(st, cfg["state_model_sample_matches"])
     st.write("state_model_coefs", coefs)
     st.write("state_model_calibration", calib)
-    score_purchases(st, coefs)
+    if not load_scored(st):      # same data, sample, settings and scoring code: the saved scores are these
+        score_purchases(st, coefs)
+        save_scored(st)
 
     items = g.items.reset_index()[["item_id", "name", "slot", "tier", "cost", "activation", "component_ids"]]
     heroes = g.heroes["name"].to_dict()
@@ -287,7 +427,13 @@ def run(st: Store):
             WHERE {sc.where} GROUP BY 1
         """)
         he = he.merge(usage, on="hero_id")
-        he["buy_rate"] = he.n / he.players
+        # distinct players who bought it (n counts purchases: a sold and re-bought item counts twice)
+        buyers = st.q(f"""
+            SELECT hero_id, item_id, count(DISTINCT match_id * 64 + player_slot) buyers FROM scored
+            WHERE {sc.where.replace('m.', '')} GROUP BY ALL
+        """)
+        he = he.merge(buyers, on=["hero_id", "item_id"], how="left")
+        he["buy_rate"] = he.buyers.fillna(he.n) / he.players
         he["core"] = he.buy_rate >= cfg.get("core_buy_rate", 0.5)
         all_hero_item.append(he)
 
@@ -312,3 +458,4 @@ def run(st: Store):
         ci = ci.merge(items[["item_id", "name", "slot", "tier", "cost"]], on="item_id", how="left")
         ci["hero"] = ci.hero_id.map(heroes)
     st.write("hero_core_items", ci)
+    st.con.execute("DROP TABLE IF EXISTS state; DROP TABLE IF EXISTS pstate; DROP TABLE IF EXISTS draft")
